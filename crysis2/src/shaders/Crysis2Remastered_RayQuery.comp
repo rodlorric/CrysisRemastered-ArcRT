@@ -1,0 +1,757 @@
+// Crysis 2 Remastered: ray query (GL_EXT_ray_query) compute replacement for the game's Vulkan RT reflection pipeline.
+// Merges RayGenerationNV (0xa68897c57999d4b5), MissNV (0x3e3915827e094894), ClosestHitNV (0x47b213e6b089e665),
+// and AnyHitNV (0xa4489092c8fa45b7) into a single compute dispatch.
+// Key optimizations (mathematically identical to the game's RT pipeline):
+//  - Remaps gl_LocalInvocationIndex inside each 8x8 workgroup so each 16-lane Intel Arc wave covers a 4x4 tile.
+//  - Removes dead 3x3 normal loop (9 -> 1 fetch) and early-outs non-reflective pixels before depth/frustum/reflection math.
+//  - Reuses centerDepth instead of re-sampling depthTex during SSR and SSR hit output.
+//  - Rolls the 32-step SSR loop with [[dont_unroll]] for lower register pressure and tighter I-cache footprint.
+//  - Uses bit shifts/masks for 32x32 atlas pool indexing (`>> 10`, `& 1023`, `>> 5`, `& 31`), caches MaterialInfo once,
+//    skips redundant checkerboard recomputation in alpha-test, and skips dead tangent/bitangent interpolation in TBN*vec3(0,0,1).
+//  - Uses a branchless pool-0 fast path when albedo and specular both reside in geomPool_TTex0, overlapping vertex loads
+//    behind texture latency.
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint LAUNCH_W = 1u;
+layout(constant_id = 1) const uint LAUNCH_H = 1u;
+// Screen-space reflection march cap: 32 (exact) by default, 16 in ARCRT_FAST_MODE=1.
+// Rays that exit SSR fall through to hardware BVH ray tracing.
+layout(constant_id = 2) const uint SSR_STEPS = 32u;
+// Ray flags for rayQueryInitializeEXT: 16u (CullBackFacingTriangles) by default,
+// or 16u | 512u (gl_RayFlagsSkipAABBsKHR) when VK_KHR_ray_tracing_maintenance1 is available.
+layout(constant_id = 3) const uint RAY_FLAGS = 16u;
+// Perceptual fast mode (ARCRT_FAST_MODE=1): preserves full SSR near camera/weapon, trims rough/distant world SSR.
+layout(constant_id = 4) const uint FAST_MODE = 0u;
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+const vec3 kHemisphereSamples[128] = vec3[](
+    vec3(0.378169000148773193359375, 0.6221129894256591796875, 0.6855390071868896484375),
+    vec3(0.739082992076873779296875, -0.4520510137081146240234375, 0.4994060099124908447265625),
+    vec3(0.24105100333690643310546875, 0.678170979022979736328125, 0.694245994091033935546875),
+    vec3(0.04191400110721588134765625, -0.51284897327423095703125, 0.8574550151824951171875),
+    vec3(-0.4931440055370330810546875, 0.3048680126667022705078125, 0.814778983592987060546875),
+    vec3(0.1653459966182708740234375, -0.07314600050449371337890625, 0.983519017696380615234375),
+    vec3(-0.284043014049530029296875, 0.818499982357025146484375, 0.4993770122528076171875),
+    vec3(0.123435996472835540771484375, -0.21668000519275665283203125, 0.96840798854827880859375),
+    vec3(-0.40431499481201171875, -0.766252994537353515625, 0.499383985996246337890625),
+    vec3(-0.529730975627899169921875, -0.685169994831085205078125, 0.4999270141124725341796875),
+    vec3(0.1213620007038116455078125, 0.7684710025787353515625, 0.628269970417022705078125),
+    vec3(-0.59830701351165771484375, 0.4985530078411102294921875, 0.627274990081787109375),
+    vec3(-0.50504601001739501953125, -0.51913201808929443359375, 0.689513981342315673828125),
+    vec3(0.3568280041217803955078125, -0.590905010700225830078125, 0.723537027835845947265625),
+    vec3(-0.703321993350982666015625, 0.210539996623992919921875, 0.678978025913238525390625),
+    vec3(-0.3079729974269866943359375, 0.67152202129364013671875, 0.67395198345184326171875),
+    vec3(0.2863549888134002685546875, -0.460606992244720458984375, 0.840143978595733642578125),
+    vec3(-0.639542996883392333984375, -0.58399999141693115234375, 0.499929010868072509765625),
+    vec3(0.590668022632598876953125, -0.4361070096492767333984375, 0.678911983966827392578125),
+    vec3(-0.616949021816253662109375, -0.0064539997838437557220458984375, 0.786976993083953857421875),
+    vec3(-0.744906008243560791015625, -0.081317000091075897216796875, 0.662195980548858642578125),
+    vec3(0.3625409901142120361328125, 0.1220709979534149169921875, 0.9239389896392822265625),
+    vec3(-0.730436027050018310546875, -0.4661130011081695556640625, 0.4992020130157470703125),
+    vec3(0.59707701206207275390625, 0.2936910092830657958984375, 0.74648797512054443359375),
+    vec3(-0.573131024837493896484375, 0.1362099945545196533203125, 0.808063983917236328125),
+    vec3(-0.806034028530120849609375, 0.317660987377166748046875, 0.4994010031223297119140625),
+    vec3(0.735930025577545166015625, 0.042433999478816986083984375, 0.675725996494293212890625),
+    vec3(-0.320143997669219970703125, 0.504074990749359130859375, 0.80213201045989990234375),
+    vec3(-0.26606500148773193359375, -0.18873299658298492431640625, 0.945298016071319580078125),
+    vec3(0.617299020290374755859375, 0.4414030015468597412109375, 0.651233017444610595703125),
+    vec3(0.360673010349273681640625, 0.475091993808746337890625, 0.802622020244598388671875),
+    vec3(0.3415670096874237060546875, 0.3267590105533599853515625, 0.881226003170013427734375),
+    vec3(-0.3691410124301910400390625, -0.080812998116016387939453125, 0.9258530139923095703125),
+    vec3(-0.0177769996225833892822265625, -0.2616670131683349609375, 0.964994013309478759765625),
+    vec3(0.21383400261402130126953125, -0.839652001857757568359375, 0.499260008335113525390625),
+    vec3(-0.4108540117740631103515625, -0.224307000637054443359375, 0.883677005767822265625),
+    vec3(0.51991498470306396484375, -0.305458009243011474609375, 0.79773700237274169921875),
+    vec3(0.4140940010547637939453125, -0.1458919942378997802734375, 0.89846599102020263671875),
+    vec3(0.180236995220184326171875, -0.566420972347259521484375, 0.80416500568389892578125),
+    vec3(-0.22472299635410308837890625, -0.0463990010321140289306640625, 0.97331798076629638671875),
+    vec3(0.3713879883289337158203125, -0.2888369858264923095703125, 0.88240802288055419921875),
+    vec3(0.205926001071929931640625, 0.069687999784946441650390625, 0.976082980632781982421875),
+    vec3(-0.13908100128173828125, 0.855175018310546875, 0.499332010746002197265625),
+    vec3(-0.1852259933948516845703125, 0.1079899966716766357421875, 0.976743996143341064453125),
+    vec3(0.2588230073451995849609375, 0.82691299915313720703125, 0.4992249906063079833984375),
+    vec3(0.82194197177886962890625, 0.2739529907703399658203125, 0.4993610084056854248046875),
+    vec3(-0.3500140011310577392578125, -0.4753740131855010986328125, 0.807161986827850341796875),
+    vec3(0.501956999301910400390625, -0.556263983249664306640625, 0.6622769832611083984375),
+    vec3(0.865907013416290283203125, -0.0288869999349117279052734375, 0.4993700087070465087890625),
+    vec3(0.497788012027740478515625, 0.53341400623321533203125, 0.68386900424957275390625),
+    vec3(-0.047816000878810882568359375, 0.16426800191402435302734375, 0.985256016254425048828125),
+    vec3(0.22145999968051910400390625, 0.53016197681427001953125, 0.818463981151580810546875),
+    vec3(0.24426700174808502197265625, 0.21469299495220184326171875, 0.945643007755279541015625),
+    vec3(0.37585198879241943359375, -0.7806680202484130859375, 0.499291002750396728515625),
+    vec3(-0.55614602565765380859375, -0.2594650089740753173828125, 0.78954398632049560546875),
+    vec3(0.5037419795989990234375, -0.704608023166656494140625, 0.499772012233734130859375),
+    vec3(0.104143999516963958740234375, 0.620827019214630126953125, 0.777000010013580322265625),
+    vec3(-0.164128005504608154296875, 0.707706987857818603515625, 0.68717801570892333984375),
+    vec3(0.4797169864177703857421875, 0.383902013301849365234375, 0.788981020450592041015625),
+    vec3(-0.7995510101318359375, -0.332863986492156982421875, 0.499918997287750244140625),
+    vec3(-0.182298004627227783203125, 0.56028997898101806640625, 0.8079869747161865234375),
+    vec3(-0.471507012844085693359375, 0.0275320000946521759033203125, 0.881431996822357177734375),
+    vec3(0.599240005016326904296875, -0.01853300072252750396728515625, 0.800355017185211181640625),
+    vec3(0.856709003448486328125, 0.129519999027252197265625, 0.499273002147674560546875),
+    vec3(-0.59689998626708984375, -0.402049005031585693359375, 0.694310009479522705078125),
+    vec3(-0.4368019998073577880859375, 0.597853004932403564453125, 0.67214202880859375),
+    vec3(0.2270469963550567626953125, -0.32350099086761474609375, 0.91858398914337158203125),
+    vec3(0.01001800037920475006103515625, 0.866074025630950927734375, 0.499816000461578369140625),
+    vec3(0.635371029376983642578125, 0.58914601802825927734375, 0.499208986759185791015625),
+    vec3(-0.738897025585174560546875, 0.4519279897212982177734375, 0.4997920095920562744140625),
+    vec3(0.268907010555267333984375, -0.18085299432277679443359375, 0.94603502750396728515625),
+    vec3(-0.2677269876003265380859375, -0.823997974395751953125, 0.499350011348724365234375),
+    vec3(0.4597130119800567626953125, 0.2348479926586151123046875, 0.85645198822021484375),
+    vec3(0.708010971546173095703125, -0.125973999500274658203125, 0.694873988628387451171875),
+    vec3(0.523684024810791015625, 0.68980300426483154296875, 0.499927997589111328125),
+    vec3(-0.452187001705169677734375, -0.366908013820648193359375, 0.81296098232269287109375),
+    vec3(0.650011003017425537109375, -0.572763979434967041015625, 0.49942600727081298828125),
+    vec3(-0.17003299295902252197265625, -0.71103000640869140625, 0.68229401111602783203125),
+    vec3(-0.08373899757862091064453125, -9.9999997473787516355514526367188e-06, 0.99648797512054443359375),
+    vec3(0.847961008548736572265625, -0.1761679947376251220703125, 0.4999270141124725341796875),
+    vec3(-0.4580880105495452880859375, 0.449068009853363037109375, 0.7671329975128173828125),
+    vec3(-0.3265399932861328125, 0.062017001211643218994140625, 0.943147003650665283203125),
+    vec3(-0.115667998790740966796875, -0.85046899318695068359375, 0.513150990009307861328125),
+    vec3(-0.6996719837188720703125, -0.22291600704193115234375, 0.678798973560333251953125),
+    vec3(-0.102692998945713043212890625, -0.5466330051422119140625, 0.831052005290985107421875),
+    vec3(0.762754976749420166015625, 0.4107759892940521240234375, 0.4994679987430572509765625),
+    vec3(-0.437860012054443359375, 0.747672975063323974609375, 0.499262988567352294921875),
+    vec3(0.2023870050907135009765625, 0.377597987651824951171875, 0.90358102321624755859375),
+    vec3(0.309792995452880859375, -0.03712899982929229736328125, 0.950079023838043212890625),
+    vec3(0.805208981037139892578125, -0.3189260065555572509765625, 0.499924004077911376953125),
+    vec3(-0.392785012722015380859375, -0.61781597137451171875, 0.681191980838775634765625),
+    vec3(0.4522800147533416748046875, 0.00336700002662837505340576171875, 0.891870021820068359375),
+    vec3(-0.637108981609344482421875, 0.3435150086879730224609375, 0.68999302387237548828125),
+    vec3(0.037023000419139862060546875, -0.86565601825714111328125, 0.499267995357513427734375),
+    vec3(-0.30778801441192626953125, -0.332127988338470458984375, 0.891604006290435791015625),
+    vec3(-0.059482999145984649658203125, -0.4047169983386993408203125, 0.912504971027374267578125),
+    vec3(0.664727985858917236328125, -0.27146899700164794921875, 0.6960179805755615234375),
+    vec3(-0.3414590060710906982421875, 0.3550960123538970947265625, 0.87023699283599853515625),
+    vec3(0.06071700155735015869140625, 0.033881001174449920654296875, 0.997579991817474365234375),
+    vec3(-0.14922000467777252197265625, 0.2739050090312957763671875, 0.950110018253326416015625),
+    vec3(-0.0321299992501735687255859375, 0.561559021472930908203125, 0.8268129825592041015625),
+    vec3(-0.16325299441814422607421875, -0.2962169945240020751953125, 0.941065013408660888671875),
+    vec3(-0.5769100189208984375, 0.646431028842926025390625, 0.4993009865283966064453125),
+    vec3(-0.02664799988269805908203125, -0.67393100261688232421875, 0.738313972949981689453125),
+    vec3(-0.24724699556827545166015625, -0.58376801013946533203125, 0.77335798740386962890625),
+    vec3(-0.848375022411346435546875, 0.17559500038623809814453125, 0.4994269907474517822265625),
+    vec3(0.02088000066578388214111328125, -0.10865800082683563232421875, 0.9938600063323974609375),
+    vec3(0.08435499668121337890625, -0.3695000112056732177734375, 0.925393998622894287109375),
+    vec3(0.563489019870758056640625, 0.12699000537395477294921875, 0.816304981708526611328125),
+    vec3(0.08516900241374969482421875, 0.4705249965190887451171875, 0.878266990184783935546875),
+    vec3(-0.287030994892120361328125, 0.2171649932861328125, 0.932981014251708984375),
+    vec3(0.063775002956390380859375, 0.3238939940929412841796875, 0.94394099712371826171875),
+    vec3(0.43039798736572265625, -0.4251889884471893310546875, 0.79622399806976318359375),
+    vec3(0.100362002849578857421875, 0.1777620017528533935546875, 0.978941977024078369140625),
+    vec3(-0.121303997933864593505859375, -0.15385000407695770263671875, 0.98062002658843994140625),
+    vec3(-0.20285899937152862548828125, 0.4120999872684478759765625, 0.888269007205963134765625),
+    vec3(-0.515206992626190185546875, -0.116261996328830718994140625, 0.84914398193359375),
+    vec3(0.253169000148773193359375, -0.696675002574920654296875, 0.671230018138885498046875),
+    vec3(-0.84504497051239013671875, -0.1913399994373321533203125, 0.4992879927158355712890625),
+    vec3(-0.42894899845123291015625, 0.17056800425052642822265625, 0.8870790004730224609375),
+    vec3(0.3964050114154815673828125, 0.770471990108489990234375, 0.49923598766326904296875),
+    vec3(0.109250999987125396728515625, -0.734546005725860595703125, 0.66970598697662353515625),
+    vec3(0.701116979122161865234375, 0.18895600736141204833984375, 0.68755400180816650390625),
+    vec3(-0.7456409931182861328125, 0.067207999527454376220703125, 0.662949979305267333984375),
+    vec3(-0.0544559992849826812744140625, 0.4134120047092437744140625, 0.908914029598236083984375),
+    vec3(0.56142199039459228515625, -0.16409899294376373291015625, 0.811096012592315673828125),
+    vec3(-0.015350000001490116119384765625, 0.71115601062774658203125, 0.702866971492767333984375),
+    vec3(-0.20511199533939361572265625, -0.4392080008983612060546875, 0.874656975269317626953125));
+
+layout(set = 0, binding = 25, std140) uniform FrameParameters
+{
+    vec4 SVO_FrameIdByte;
+    vec4 SvoParamsRT;
+    vec4 CV_SunLightDir;
+    mat4 SVO_ViewProj;
+    vec4 SVO_CamPos;
+    vec4 SVO_DepthTargetRes;
+    vec4 SVO_ParamsMisc;
+    vec4 SVO_FrustumTR;
+    vec4 SVO_curVisAreaAmbient;
+    vec4 SvoParamsMisc;
+    vec4 PS_NearFarClipDist;
+    vec4 SVO_ScreenSize;
+    mat3x4 SVO_ReprojectionMatrix;
+    vec4 SvoParamsDiffuse;
+    vec4 SvoParamsCommon;
+    vec4 SVO_FrustumTL;
+    vec4 ScreenResolution;
+    vec4 CV_WorldViewPosition;
+    vec4 SVO_FrustumBL;
+    vec4 SVO_ProjRatio;
+    vec4 SVO_RTDebugView;
+    vec4 SvoParamsMisc4;
+    vec4 SvoParamsInject;
+} frame;
+
+layout(set = 0, binding = 4) uniform sampler pointSampler;
+layout(set = 0, binding = 7) uniform sampler linearSampler;
+layout(set = 0, binding = 14) uniform texture2D depthTexture;
+layout(set = 0, binding = 15) uniform texture2D normalTexture;
+layout(set = 0, binding = 19) uniform texture2D depthTextureSST;
+layout(set = 0, binding = 20) uniform texture2D depthTextureHRSST;
+layout(set = 0, binding = 9) uniform texture2D sceneColorTexture;
+layout(set = 0, binding = 0, rgba32f) uniform writeonly image2D gOutput0;
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D gOutput1;
+layout(set = 0, binding = 2, rgba32f) uniform writeonly image2D gOutput2;
+layout(set = 0, binding = 3, rgba32f) uniform writeonly image2D gOutput3;
+layout(set = 0, binding = 17) uniform accelerationStructureEXT sceneBVH;
+
+struct InstanceProperties
+{
+    uint baseNonOpaqueIndexOffset;
+};
+
+struct MaterialInfo
+{
+    uint albedoTexIndex;
+    uint normalTexIndex;
+    uint specularTexIndex;
+    uint detailTexIndex;
+    uint bumpDiffuseTexIndex;
+    uint decalOverlayTexIndex;
+    uint emmitanceIndex;
+    uint customTexIndex;
+    uint customSecondaryTexIndex;
+    uint subsurfaceTexIndex;
+    uint opacityTexIndex;
+    vec2 texOffset;
+    vec2 texScale;
+    uint shadingModel;
+    float specularColorLuminance;
+    float emissiveStrength;
+    float specularShineness;
+    vec4 diffuseColor;
+    float opacity;
+    float alphaTestRef;
+    float SpecMapChannelR;
+    float SpecMapChannelG;
+    float SpecMapChannelB;
+    float GlossMapChannelB;
+    float GlossFromDiffuseAmount;
+    float GlossFromDiffuseContrast;
+    float GlossFromDiffuseBrightness;
+    float GlossFromDiffuseOffset;
+    float BlendFactor;
+    float BlendMaskTiling;
+    float BlendFalloff;
+    float BlendLayer2Specular;
+    float FresnelBias;
+    float FresnelScale;
+    vec4 DirtTint;
+    float DirtStrength;
+    float DirtGlossFactor;
+    float DirtMapAlphaInfluence;
+    float DirtTiling;
+};
+
+struct Vertex
+{
+    vec3 pos;
+    uint matIdx;
+    vec4 tangent;
+    vec4 bitangent;
+    vec4 color;
+    vec2 texCoord;
+};
+
+layout(set = 0, binding = 18, scalar) uniform InstanceBuffer
+{
+    InstanceProperties instanceProp[8192];
+} instancesProps;
+
+layout(set = 0, binding = 16, scalar) readonly buffer MaterialBuffer
+{
+    MaterialInfo materials[];
+} materialBuffer;
+
+layout(set = 0, binding = 32, scalar) readonly buffer MeshBuffer
+{
+    Vertex vertices[];
+} meshes[];
+
+layout(set = 0, binding = 11) uniform texture2D geomPool_TTex0;
+layout(set = 0, binding = 12) uniform texture2D geomPool_TTex1;
+layout(set = 0, binding = 13) uniform texture2D geomPool_TTex2;
+
+vec2 atlasUVFromIndex(int localIdx, vec2 uv)
+{
+    int tileX = localIdx >> 5;
+    int tileY = localIdx & 31;
+    return vec2(0.03125) * (fract(uv) + vec2(float(tileX), float(tileY)));
+}
+
+vec4 sampleAtlasRaw(int texIdx, vec2 uv, vec4 fallback)
+{
+    if (texIdx < 0)
+        return fallback;
+    int pool = texIdx >> 10;
+    vec2 coord = atlasUVFromIndex(texIdx & 1023, uv);
+    if (pool == 0)
+        return textureLod(sampler2D(geomPool_TTex0, linearSampler), coord, 0.0);
+    else if (pool == 1)
+        return textureLod(sampler2D(geomPool_TTex1, linearSampler), coord, 0.0);
+    else
+        return textureLod(sampler2D(geomPool_TTex2, linearSampler), coord, 0.0);
+}
+
+vec4 sampleAtlasSrgb(int texIdx, vec2 uv, vec4 fallback)
+{
+    if (texIdx < 0)
+        return fallback;
+    vec4 raw = sampleAtlasRaw(texIdx, uv, fallback);
+    return vec4(pow(raw.xyz, vec3(2.2002201080322265625)), raw.w);
+}
+
+void main()
+{
+    // 4x4 tile swizzle per 16-lane wave inside the 16x8 workgroup (8 SIMD16 waves = 4x2 tiles),
+    // matching 1 Xe-core's 8 XVEs on Intel Arc for spatial ray coherence.
+    uint sub = gl_LocalInvocationIndex >> 4u;
+    uint lane = gl_LocalInvocationIndex & 15u;
+    uvec2 localCoord = uvec2(((sub & 3u) << 2u) | (lane & 3u), ((sub >> 2u) << 2u) | (lane >> 2u));
+    uvec2 launchPixel = gl_WorkGroupID.xy * uvec2(16u, 8u) + localCoord;
+    if (launchPixel.x >= LAUNCH_W || launchPixel.y >= LAUNCH_H)
+        return;
+
+    ivec2 halfResAxes = ivec2(greaterThan(frame.SVO_DepthTargetRes.zw, vec2(1.0)));
+    bool halfResX = halfResAxes.x != 0;
+    bool halfResY = halfResAxes.y != 0;
+    ivec2 checkerOffset;
+    if (halfResX && (!halfResY))
+        checkerOffset = ivec2(int(frame.SVO_FrameIdByte.x) & 1, 0);
+    else if ((!halfResX) && halfResY)
+        checkerOffset = ivec2(0, int(frame.SVO_FrameIdByte.x) & 1);
+    else if (halfResX && halfResY)
+    {
+        int fi = int(frame.SVO_FrameIdByte.x);
+        checkerOffset = ivec2(fi & 1, (fi / 2) & 1);
+    }
+    else
+        checkerOffset = ivec2(0);
+
+    uvec2 scaledPixel = uvec2(halfResX ? (launchPixel.x * 2u) : launchPixel.x,
+                              halfResY ? (launchPixel.y * 2u) : launchPixel.y);
+    uvec2 outputPixel = scaledPixel + uvec2(checkerOffset);
+    vec2 screenUV = (vec2(outputPixel) + vec2(0.5)) * frame.SVO_ScreenSize.zw;
+
+    // Fetch center normal + smoothness first so non-reflective pixels exit before depth/frustum/reflection math.
+    vec4 normalSample = textureLod(sampler2D(normalTexture, pointSampler), screenUV, 0.0);
+    float smoothness = pow(clamp(fract(normalSample.w * 1.99609375) * frame.SVO_CamPos.w, 0.0, 1.0),
+                           frame.SVO_RTDebugView.w);
+    if (!(smoothness > frame.SvoParamsRT.z))
+    {
+        imageStore(gOutput0, ivec2(outputPixel), vec4(0.0));
+        imageStore(gOutput1, ivec2(outputPixel), vec4(0.0));
+        imageStore(gOutput2, ivec2(outputPixel), vec4(0.0));
+        imageStore(gOutput3, ivec2(outputPixel), vec4(0.0));
+        return;
+    }
+
+    vec3 surfaceNormal = normalize((normalSample.xyz * 2.0) - vec3(1.0));
+    float centerDepth = textureLod(sampler2D(depthTexture, pointSampler), screenUV, 0.0).x;
+
+    vec3 frustumRay = (frame.SVO_FrustumTL.xyz * ((1.0 - screenUV.x) - screenUV.y)) +
+                      ((frame.SVO_FrustumTR.xyz * screenUV.x) + (frame.SVO_FrustumBL.xyz * screenUV.y));
+    vec4 cameraPos = frame.CV_WorldViewPosition;
+    vec3 worldPos = (frustumRay * centerDepth) + cameraPos.xyz;
+    float cameraDist = length(worldPos - cameraPos.xyz);
+    vec3 viewDir = normalize(frustumRay);
+    vec3 idealRefl = normalize(reflect(viewDir, surfaceNormal));
+
+    vec3 rayDir;
+    float spread = frame.SVO_curVisAreaAmbient.w;
+    if (spread > 0.0)
+    {
+        int sampleIdx =
+            int(fract(52.98291778564453125 *
+                      fract(dot((screenUV * frame.SVO_ScreenSize.xy) +
+                                    (vec2(32.66500091552734375, 11.81499958038330078125) * (frame.SVO_FrameIdByte.x * 2.0)),
+                                vec2(0.067110560834407806396484375, 0.005837149918079376220703125)))) *
+                128.0) &
+            127;
+        vec3 hemi = kHemisphereSamples[sampleIdx];
+        float hemiZ = hemi.z - frame.SvoParamsCommon.y;
+        int rotIdx = ((int(frame.SVO_FrameIdByte.x) / max(1 + halfResAxes.x, 1 + halfResAxes.y)) / 2) & 3;
+        vec3 rotatedHemi;
+        if (rotIdx == 1)
+            rotatedHemi = vec3(-hemi.y, hemi.x, hemiZ);
+        else if (rotIdx == 2)
+            rotatedHemi = vec3(-hemi.x, -hemi.y, hemiZ);
+        else if (rotIdx == 3)
+            rotatedHemi = vec3(hemi.y, -hemi.x, hemiZ);
+        else
+            rotatedHemi = vec3(hemi.xy, hemiZ);
+
+        float rz = idealRefl.z;
+        vec3 scattered;
+        if (rz > (-0.999000012874603271484375))
+        {
+            float denom = 1.0 + rz;
+            float invDenom = 1.0 / denom;
+            float ry = idealRefl.y;
+            float rx = idealRefl.x;
+            float crossTerm = ((-1.0 / denom) * ry) * rx;
+            mat3 rotMat = mat3(
+                vec3(((invDenom * ry) * ry) + rz, crossTerm, -rx),
+                vec3(crossTerm, ((invDenom * rx) * rx) + rz, -ry),
+                vec3(rx, ry, rz));
+            scattered = normalize(rotMat * normalize(rotatedHemi));
+        }
+        else
+        {
+            scattered = normalize(vec3(rotatedHemi.xy, -rotatedHemi.z));
+        }
+        rayDir = normalize((((scattered - idealRefl) * clamp(0.949999988079071044921875 - smoothness, 0.0, 1.0)) * spread) +
+                           idealRefl);
+    }
+    else
+    {
+        rayDir = normalize(idealRefl);
+    }
+
+    vec3 rayOrigin =
+        worldPos + ((surfaceNormal - viewDir) * (0.0199999995529651641845703125 + (cameraDist * 0.00069999997504055500030517578125)));
+
+    // Screen-space reflection (SSR) pass (exact match to RayGenerationNV in default mode).
+    bool nearCameraSsr = (cameraDist <= 2.5);
+    uint ssrStepCap = ((FAST_MODE != 0u) && (!nearCameraSsr)) ? (SSR_STEPS >> 1u) : SSR_STEPS;
+    float ssrMaxDepth = ((FAST_MODE != 0u) && (!nearCameraSsr)) ? 18.0 : 32.0;
+    bool ssrAllowed = (FAST_MODE == 0u) || nearCameraSsr || (smoothness >= 0.45);
+    if ((ssrStepCap > 0u) && ssrAllowed && (frame.SvoParamsDiffuse.z > 0.0) && (frame.SvoParamsMisc4.y < cameraDist) &&
+        (centerDepth < 1.0))
+    {
+        vec4 clipDir = vec4(rayDir, 0.0) * frame.SVO_ViewProj;
+        vec4 orgClip = vec4(rayOrigin, 1.0) * frame.SVO_ViewProj;
+        vec4 offClip = orgClip - (clipDir * 0.0500000007450580596923828125);
+        vec4 offNdc = offClip / vec4(offClip.w);
+        vec4 orgNdc = orgClip / vec4(orgClip.w);
+        vec2 orgUV = (vec2(orgNdc.x, -orgNdc.y) * 0.5) + vec2(0.5);
+        vec2 uvScale = vec2(0.0500000007450580596923828125) / abs(orgUV - ((vec2(offNdc.x, -offNdc.y) * 0.5) + vec2(0.5)));
+        float stepLen = min(uvScale.x, uvScale.y) * 0.03125;
+        float stepNoise = fract(52.98291778564453125 *
+                                fract(dot(((orgUV * frame.SVO_ScreenSize.xy) * 11.0) +
+                                              (vec2(32.66500091552734375, 11.81499958038330078125) * frame.SVO_FrameIdByte.y),
+                                          vec2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+        float stepJitter = mix(1.0, stepNoise, mix(0.3499999940395355224609375, 0.0500000007450580596923828125, smoothness));
+
+        float nearFarY = frame.PS_NearFarClipDist.y;
+        float projRatioX = frame.SVO_ProjRatio.x;
+        float projRatioYFar = frame.SVO_ProjRatio.y * nearFarY;
+
+        vec2 prevUV = orgUV;
+        vec4 prevClip = orgClip;
+        float traveled = 0.0;
+        float prevErr = -1.0;
+
+        [[dont_unroll]] for (int stepIdx = 0; stepIdx < int(ssrStepCap); stepIdx++)
+        {
+            float dt = stepLen * stepJitter;
+            float nextDist = traveled + dt;
+            vec4 nextClip = prevClip + (clipDir * dt);
+            float invW = 1.0 / nextClip.w;
+            vec2 nextUV = (vec2(nextClip.x, -nextClip.y) * (0.5 * invW)) + vec2(0.5);
+            float nextZ = nextClip.z * invW;
+            if (nextUV.x < 0.0 || nextUV.x > 1.0 || nextUV.y < 0.0 || nextUV.y > 1.0 || nextZ < 0.0 || nextZ > 1.0)
+                break;
+
+            float rayDepth = projRatioYFar / (nextZ - projRatioX);
+            if (rayDepth > ssrMaxDepth)
+                break;
+
+            float sceneDepth = textureLod(sampler2D(depthTextureHRSST, linearSampler), nextUV, 0.0).x * nearFarY;
+            vec2 dUV = abs(nextUV - prevUV);
+            float nextStep = min((dt * 0.03125) / max(dUV.x, dUV.y), sceneDepth * 0.100000001490116119384765625);
+            float curErr = rayDepth - sceneDepth;
+            if (curErr > 0.0 && curErr < ((nextStep + 0.0199999995529651641845703125) * 1.25))
+            {
+                vec2 refinedUV = mix(nextUV, prevUV, vec2(clamp(curErr / (curErr - prevErr), 0.0, 1.0)));
+                vec2 edgeVec = clamp(((vec2(0.5) - abs(refinedUV - vec2(0.5))) * 15.0) /
+                                         vec2(0.001000000047497451305389404296875 + abs(dot(viewDir, surfaceNormal))),
+                                     vec2(0.0), vec2(1.0));
+                float edgeMin = min(edgeVec.x, edgeVec.y);
+                float edgeNoise = fract(52.98291778564453125 *
+                                        fract(dot((screenUV * frame.SVO_ScreenSize.xy) +
+                                                      (vec2(32.66500091552734375, 11.81499958038330078125) * frame.SVO_FrameIdByte.x),
+                                                  vec2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+                if (((edgeMin * edgeMin) * (3.0 - (2.0 * edgeMin))) >= (edgeNoise * edgeNoise))
+                {
+                    if (dot(((textureLod(sampler2D(normalTexture, linearSampler), refinedUV, 0.0) * 2.0) - vec4(1.0)).xyz, -rayDir) >
+                        (rayDepth * (-0.001000000047497451305389404296875)))
+                    {
+                        float refinedDepth = textureLod(sampler2D(depthTextureHRSST, linearSampler), refinedUV, 0.0).x;
+                        vec3 reproj = vec4(refinedUV, 1.0, 1.0 / refinedDepth) * frame.SVO_ReprojectionMatrix;
+                        vec2 reprojUV = reproj.xy / vec2(reproj.z);
+                        vec2 border = abs(reprojUV - vec2(0.5)) * 2.0;
+                        float borderFade =
+                            smoothstep(0.0, 1.0,
+                                       (1.0 - clamp((border.x - 0.800000011920928955078125) * 5.000000476837158203125, 0.0, 1.0)) *
+                                           (1.0 - clamp((border.y - 0.800000011920928955078125) * 5.000000476837158203125, 0.0, 1.0)));
+                        if (borderFade > stepNoise &&
+                            abs((refinedDepth / textureLod(sampler2D(depthTextureSST, linearSampler), reprojUV, 0.0).x) - 1.0) <
+                                0.100000001490116119384765625)
+                        {
+                            vec3 rgb = min(textureLod(sampler2D(sceneColorTexture, linearSampler), reprojUV, 0.0).xyz, vec3(40.0));
+                            float energy = length(rgb);
+                            float absHit = abs(nextDist);
+                            float camHitDist = length(((rayOrigin + (rayDir * nextDist)) - (normalize(rayDir) * absHit)) - cameraPos.xyz);
+                            imageStore(gOutput0, ivec2(outputPixel), vec4(rayDir * energy, energy));
+                            imageStore(gOutput1, ivec2(outputPixel), vec4(rgb, centerDepth + (camHitDist / (camHitDist + absHit))));
+                            imageStore(gOutput2, ivec2(outputPixel), vec4(0.0));
+                            imageStore(gOutput3, ivec2(outputPixel), vec4(0.0));
+                            return;
+                        }
+                    }
+                }
+                break;
+            }
+
+            prevUV = nextUV;
+            traveled = nextDist;
+            prevClip = nextClip;
+            stepLen = nextStep;
+            prevErr = curErr;
+        }
+    }
+
+    // Inline ray query BVH traversal (RAY_FLAGS = CullBackFacingTriangles [| SkipAABBsKHR], tMin = 0.0)
+    float maxDist = frame.SvoParamsRT.x;
+
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, sceneBVH, RAY_FLAGS, 0xFFu, rayOrigin, 0.0, rayDir, maxDist);
+
+    float alphaDitherThresh =
+        (0.20000000298023223876953125 + (((outputPixel.x & 1u) != 0u) ? 0.20000000298023223876953125 : 0.0)) +
+        (((outputPixel.y & 1u) != 0u) ? 0.4000000059604644775390625 : 0.0);
+
+    while (rayQueryProceedEXT(query))
+    {
+        if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            uint hitGroup = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, false) +
+                            rayQueryGetIntersectionGeometryIndexEXT(query, false);
+            if (hitGroup != 1u)
+            {
+                rayQueryConfirmIntersectionEXT(query);
+            }
+            else
+            {
+                uint meshIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)) & 8191u;
+                uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
+                uint v0 = (3u * primIdx) + instancesProps.instanceProp[meshIndex].baseNonOpaqueIndexOffset;
+
+                uint mIdx = nonuniformEXT(meshIndex);
+                uint matIdx = meshes[mIdx].vertices[v0].matIdx;
+                float matOpacity = materialBuffer.materials[matIdx].opacity;
+                if (matOpacity >= alphaDitherThresh)
+                {
+                    int albedoIdx = int(materialBuffer.materials[matIdx].albedoTexIndex) - 1;
+                    float alpha = 1.0;
+                    if (albedoIdx >= 0)
+                    {
+                        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, false);
+                        vec2 uv0 = meshes[mIdx].vertices[v0].texCoord;
+                        vec2 uv1 = meshes[mIdx].vertices[v0 + 1u].texCoord;
+                        vec2 uv2 = meshes[mIdx].vertices[v0 + 2u].texCoord;
+                        vec2 texOff = materialBuffer.materials[matIdx].texOffset;
+                        vec2 texScale = materialBuffer.materials[matIdx].texScale;
+                        vec2 interpUV = ((uv0 * ((1.0 - bary.x) - bary.y)) + (uv1 * bary.x)) + (uv2 * bary.y);
+                        alpha = sampleAtlasRaw(albedoIdx, (interpUV + texOff) * texScale, vec4(0.0, 0.0, 0.0, 1.0)).w;
+                    }
+                    if ((alpha * matOpacity) >= alphaDitherThresh)
+                        rayQueryConfirmIntersectionEXT(query);
+                }
+            }
+        }
+    }
+
+    // Miss shader (MissNV)
+    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT)
+    {
+        float missMaxDist = frame.SvoParamsRT.x;
+        imageStore(gOutput0, ivec2(outputPixel), vec4(rayDir, 4095.0));
+        imageStore(gOutput1, ivec2(outputPixel), vec4(1.0));
+        imageStore(gOutput2, ivec2(outputPixel), vec4((rayOrigin + (rayDir * missMaxDist)) - frame.CV_WorldViewPosition.xyz, 1.0));
+        imageStore(gOutput3, ivec2(outputPixel), vec4(rayDir, missMaxDist + 1.0));
+        return;
+    }
+
+    // Closest hit shader (ClosestHitNV)
+    uint committedHitGroup = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, true) +
+                             rayQueryGetIntersectionGeometryIndexEXT(query, true);
+    uint meshIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)) & 8191u;
+    uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
+    float hitT = rayQueryGetIntersectionTEXT(query, true);
+    float w0 = (1.0 - bary.x) - bary.y;
+
+    uint baseOff = (committedHitGroup == 1u) ? instancesProps.instanceProp[meshIndex].baseNonOpaqueIndexOffset : 0u;
+    uint v0 = (3u * primIdx) + baseOff;
+    uint v1 = v0 + 1u;
+    uint v2 = v0 + 2u;
+
+    uint cmIdx = nonuniformEXT(meshIndex);
+    uint matIdx = meshes[cmIdx].vertices[v0].matIdx;
+    MaterialInfo mat = materialBuffer.materials[matIdx];
+
+    bool isWorldUV = (mat.shadingModel & 16u) != 0u;
+    vec2 baseUV;
+    if (isWorldUV)
+    {
+        baseUV = ((rayOrigin + (rayDir * hitT)) * vec3(0.25)).xy;
+    }
+    else
+    {
+        vec2 uv0 = meshes[nonuniformEXT(meshIndex)].vertices[v0].texCoord;
+        vec2 uv1 = meshes[nonuniformEXT(meshIndex)].vertices[v1].texCoord;
+        vec2 uv2 = meshes[nonuniformEXT(meshIndex)].vertices[v2].texCoord;
+        baseUV = ((uv0 * w0) + (uv1 * bary.x)) + (uv2 * bary.y);
+    }
+    vec2 matUV = (baseUV + mat.texOffset) * mat.texScale;
+
+    int albedoIdx = int(mat.albedoTexIndex) - 1;
+    int specIdx = int(mat.specularTexIndex) - 1;
+
+    vec4 albedoRaw;
+    vec4 specRaw;
+    vec4 albedoTex;
+    vec4 specTex;
+    if ((uint(albedoIdx) | uint(specIdx)) < 1024u)
+    {
+        albedoRaw = textureLod(sampler2D(geomPool_TTex0, linearSampler), atlasUVFromIndex(albedoIdx, matUV), 0.0);
+        specRaw = textureLod(sampler2D(geomPool_TTex0, linearSampler), atlasUVFromIndex(specIdx, matUV), 0.0);
+        albedoTex = vec4(pow(albedoRaw.xyz, vec3(2.2002201080322265625)), albedoRaw.w);
+        specTex = vec4(pow(specRaw.xyz, vec3(2.2002201080322265625)), specRaw.w);
+    }
+    else
+    {
+        albedoTex = sampleAtlasSrgb(albedoIdx, matUV, vec4(0.0, 0.0, 0.0, 1.0));
+        specTex = sampleAtlasSrgb(specIdx, matUV, vec4(1.0));
+    }
+
+    // Overlap tangent/bitangent/transform loads behind albedo+spec texture latency.
+    vec4 t0 = meshes[nonuniformEXT(meshIndex)].vertices[v0].tangent;
+    vec4 t1 = meshes[nonuniformEXT(meshIndex)].vertices[v1].tangent;
+    vec4 t2 = meshes[nonuniformEXT(meshIndex)].vertices[v2].tangent;
+    vec4 b0 = meshes[nonuniformEXT(meshIndex)].vertices[v0].bitangent;
+    vec4 b1 = meshes[nonuniformEXT(meshIndex)].vertices[v1].bitangent;
+    vec4 b2 = meshes[nonuniformEXT(meshIndex)].vertices[v2].bitangent;
+    mat3x4 o2wT = transpose(rayQueryGetIntersectionObjectToWorldEXT(query, true));
+
+    bool hasCustom = mat.customTexIndex > 0u;
+    bool hasDirt = (mat.DirtStrength >= 0.0) && hasCustom;
+    bool hasBlend = (mat.BlendFactor >= 0.0) && hasCustom && (mat.opacityTexIndex > 0u);
+    bool isNegRefl = (mat.shadingModel & 1u) != 0u;
+    bool needVertColor = hasDirt || hasBlend || (((mat.shadingModel & 32u) != 0u) && (!isNegRefl));
+
+    vec4 vertColor = vec4(1.0);
+    if (needVertColor)
+    {
+        vec4 c0 = meshes[nonuniformEXT(meshIndex)].vertices[v0].color;
+        vec4 c1 = meshes[nonuniformEXT(meshIndex)].vertices[v1].color;
+        vec4 c2 = meshes[nonuniformEXT(meshIndex)].vertices[v2].color;
+        vertColor = ((c0 * w0) + (c1 * bary.x)) + (c2 * bary.y);
+    }
+
+    float gloss = max(0.00999999977648258209228515625, mat.specularShineness);
+    vec4 specColor;
+    if (mat.specularTexIndex > 0u)
+    {
+        if ((mat.shadingModel & 128u) != 0u)
+            gloss *= specTex.w;
+        gloss *= mix(1.0, specTex.z, clamp(mat.GlossMapChannelB, 0.0, 1.0));
+        vec3 chanMask = vec3(mat.SpecMapChannelR, mat.SpecMapChannelG, mat.SpecMapChannelB);
+        vec3 mappedSpec = mix(specTex.xyz, vec3(clamp(dot(specTex.xyz, chanMask), 0.0, 1.0)),
+                              vec3(clamp(dot(chanMask, vec3(1.0)), 0.0, 1.0)));
+        specColor = vec4(mappedSpec, specTex.w);
+    }
+    else
+    {
+        if ((mat.shadingModel & 64u) != 0u)
+        {
+            specColor = vec4(albedoTex.w);
+        }
+        else
+        {
+            float glossFromDiff = clamp(
+                mix(0.5, clamp(dot(albedoTex.xyz, vec3(mat.GlossFromDiffuseBrightness)) + mat.GlossFromDiffuseOffset, 0.0, 1.0),
+                    mat.GlossFromDiffuseContrast),
+                0.0, 1.0);
+            specColor = mix(specTex, vec4(glossFromDiff), vec4(mat.GlossFromDiffuseAmount));
+        }
+    }
+
+    vec4 curAlbedo = albedoTex;
+    vec4 curSpec = specColor;
+
+    if (hasDirt)
+    {
+        int dirtIdx = int(mat.customTexIndex) - 1;
+        vec2 dirtUV = ((baseUV * mat.DirtTiling) + mat.texOffset) * mat.texScale;
+        vec4 dirtTex = sampleAtlasSrgb(dirtIdx, dirtUV, vec4(0.5, 0.5, 1.0, 1.0));
+        vec4 dirtW = vec4((mat.DirtStrength * mix(1.0, dirtTex.w, mat.DirtMapAlphaInfluence)) * (1.0 - vertColor.w));
+        curSpec = mix(curSpec, curSpec * mat.DirtGlossFactor, dirtW);
+        curAlbedo = mix(curAlbedo, dirtTex * mat.DirtTint, dirtW);
+    }
+
+    if (hasBlend)
+    {
+        int layer2Idx = int(mat.customTexIndex) - 1;
+        vec4 layer2Tex = sampleAtlasSrgb(layer2Idx, matUV, vec4(0.5, 0.5, 1.0, 1.0));
+
+        vec2 maskBase = baseUV * mat.BlendMaskTiling;
+        vec2 maskUVBase = (mat.BlendMaskTiling != 1.0)
+                              ? vec2((maskBase.x * 0.865999996662139892578125) - (maskBase.y * 0.5),
+                                     (maskBase.x * 0.5) + (maskBase.y * 0.865999996662139892578125))
+                              : maskBase;
+        int maskIdx = int(mat.opacityTexIndex) - 1;
+        vec2 maskUV = (maskUVBase + mat.texOffset) * mat.texScale;
+        vec4 maskTex = sampleAtlasSrgb(maskIdx, maskUV, vec4(0.5, 0.5, 1.0, 1.0));
+
+        float blendW = clamp(pow(clamp((vertColor.w * maskTex.x) * (1.0 + mat.BlendFactor), 0.0, 10000.0), mat.BlendFalloff),
+                             0.0, 1.0);
+        curAlbedo = vec4(mix(curAlbedo.xyz, layer2Tex.xyz, vec3(blendW)), curAlbedo.w);
+        curSpec = mix(curSpec, vec4(layer2Tex.w), vec4(blendW));
+    }
+
+    // In ClosestHitNV the tangent-space normal is constant (0, 0, 1), so TBN * (0,0,1) == interpolated vertex normal.
+    vec3 objNormal = ((normalize(cross(t0.xyz, b0.xyz) * t0.w) * w0) +
+                      (normalize(cross(t1.xyz, b1.xyz) * t1.w) * bary.x)) +
+                     (normalize(cross(t2.xyz, b2.xyz) * t2.w) * bary.y);
+    vec3 worldNormal = normalize(normalize(objNormal) * mat3(o2wT[0].xyz, o2wT[1].xyz, o2wT[2].xyz));
+    if (!(worldNormal.z < 2.0))
+        worldNormal = vec3(0.0);
+
+    float specLum = dot(curSpec.xyz, vec3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+    ivec2 fresnelQ = clamp(ivec2(sqrt(sqrt(max(vec2(0.0), vec2(specLum * mat.FresnelBias, specLum * mat.FresnelScale)))) * 63.0),
+                           ivec2(0), ivec2(63));
+    float packedFresnel = float(fresnelQ.x + (fresnelQ.y * 64));
+    if (isNegRefl)
+        packedFresnel = -packedFresnel;
+
+    float emissive = ((mat.shadingModel & 1024u) != 0u) ? (mat.emissiveStrength * 1.33000004291534423828125) : mat.emissiveStrength;
+    vec3 emissiveNormal = worldNormal * (1.0 + (emissive * albedoTex.w));
+
+    vec3 tintColor = vertColor.xyz;
+    if (isWorldUV)
+    {
+        packedFresnel *= 0.5;
+        tintColor = vec3(0.0500000007450580596923828125);
+    }
+
+    vec3 outAlbedo = (curAlbedo.xyz * mat.diffuseColor.xyz) *
+                     mix(vec3(1.0), tintColor.zyx, bvec3((((mat.shadingModel & 32u) != 0u) || isWorldUV) && (!isNegRefl)));
+    float outSmoothness = max(0.00999999977648258209228515625, clamp(gloss, 0.0, 1.0));
+
+    float absT = abs(hitT);
+    uvec2 hitLaunchPixel = uvec2(
+        (frame.SVO_DepthTargetRes.z > 1.0) ? (outputPixel.x >> 1u) : outputPixel.x,
+        (frame.SVO_DepthTargetRes.w > 1.0) ? (outputPixel.y >> 1u) : outputPixel.y);
+    float hitOutDepth =
+        textureLod(sampler2D(depthTexture, linearSampler), vec2(hitLaunchPixel) / frame.ScreenResolution.xy, 0.0).x;
+    imageStore(gOutput0, ivec2(outputPixel), vec4(emissiveNormal, packedFresnel));
+    imageStore(gOutput1, ivec2(outputPixel), vec4(outAlbedo, hitOutDepth));
+    imageStore(gOutput2, ivec2(outputPixel), vec4((rayOrigin + (rayDir * absT)) - frame.CV_WorldViewPosition.xyz, outSmoothness));
+    imageStore(gOutput3, ivec2(outputPixel), vec4(rayDir, absT));
+}

@@ -1,0 +1,722 @@
+// Crysis 3 Remastered: ray query (GL_EXT_ray_query) compute replacement for the game's Vulkan RT reflection pipeline.
+// Merges RayGenerationNV (0xc5b62e9afd7e5841), MissNV (0x3e3915827e094894), ClosestHitNV (0x018b6a87b0008d00),
+// and AnyHitNV (0x00256ac8bf46110e) into a single compute dispatch.
+// Key optimizations (mathematically identical to the game's RT pipeline):
+//  - Remaps gl_LocalInvocationIndex inside each 8x8 workgroup so each 16-lane Intel Arc wave covers a 4x4 tile.
+//  - Removes dead 3x3 normal loop (9 -> 1 fetch) and early-outs non-reflective/translucent pixels before depth/frustum math.
+//  - Reuses centerDepth instead of re-sampling depthTex during SSR and SSR hit output.
+//  - Rolls the 32-step SSR loop with [[dont_unroll]] for lower register pressure and tighter I-cache footprint.
+//  - Uses bit shifts/masks for 32x32 atlas pool indexing (`>> 10`, `& 1023`, `>> 5`, `& 31`), caches MaterialInfo once,
+//    skips redundant checkerboard recomputation in alpha-test, and early-culls back-facing transparent tris before texture fetch.
+//  - Uses a branchless pool-0 fast path when albedo, normal, and specular all reside in geomPool_TTex0, overlapping vertex loads
+//    behind texture latency.
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint LAUNCH_W = 1u;
+layout(constant_id = 1) const uint LAUNCH_H = 1u;
+// Screen-space reflection march cap: 32 (exact) by default, 16 in ARCRT_FAST_MODE=1.
+// Rays that exit SSR fall through to hardware BVH ray tracing.
+layout(constant_id = 2) const uint SSR_STEPS = 32u;
+// Ray flags: 16u (CullBackFacingTriangles), plus 512u (SkipAABBsKHR) when VK_KHR_ray_tracing_maintenance1 is enabled.
+layout(constant_id = 3) const uint RAY_FLAGS = 16u;
+// Perceptual fast mode (ARCRT_FAST_MODE=1): keeps full SSR near the camera/weapon, trims distant/low-weight world SSR.
+layout(constant_id = 4) const uint FAST_MODE = 0u;
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+const vec3 kHemisphereSamples[32] = vec3[](
+    vec3(-0.51474797725677490234375, 0.0061409999616444110870361328125, 0.85731899738311767578125),
+    vec3(-0.275770008563995361328125, 0.575362026691436767578125, 0.770006000995635986328125),
+    vec3(-0.4879420101642608642578125, -0.71588802337646484375, 0.499417006969451904296875),
+    vec3(0.182431995868682861328125, 0.305622994899749755859375, 0.93451201915740966796875),
+    vec3(-0.709537029266357421875, -0.49721801280975341796875, 0.4993300139904022216796875),
+    vec3(-0.86022102832794189453125, 0.102214999496936798095703125, 0.4995709955692291259765625),
+    vec3(0.6517369747161865234375, 0.035314999520778656005859375, 0.757623016834259033203125),
+    vec3(0.3383289873600006103515625, 0.00101000000722706317901611328125, 0.941026985645294189453125),
+    vec3(-0.17706100642681121826171875, -0.197773993015289306640625, 0.964124023914337158203125),
+    vec3(-0.471412003040313720703125, 0.3154340088367462158203125, 0.82357299327850341796875),
+    vec3(0.4016779959201812744140625, -0.768105983734130859375, 0.4986670017242431640625),
+    vec3(0.18943400681018829345703125, 0.845845997333526611328125, 0.498658001422882080078125),
+    vec3(0.654660999774932861328125, 0.568051993846893310546875, 0.498733997344970703125),
+    vec3(0.6039860248565673828125, -0.2700870037078857421875, 0.749836027622222900390625),
+    vec3(0.105411000549793243408203125, -0.860405027866363525390625, 0.498589992523193359375),
+    vec3(0.0601609982550144195556640625, -0.5526180267333984375, 0.831260025501251220703125),
+    vec3(0.34408199787139892578125, 0.576901018619537353515625, 0.740804970264434814453125),
+    vec3(-0.203321993350982666015625, -0.84200799465179443359375, 0.4996829926967620849609375),
+    vec3(-0.15969599783420562744140625, 0.289043009281158447265625, 0.94390201568603515625),
+    vec3(-0.75742900371551513671875, -0.1897490024566650390625, 0.6247379779815673828125),
+    vec3(-0.4686729907989501953125, -0.3010590076446533203125, 0.8304870128631591796875),
+    vec3(-0.579855978488922119140625, 0.6443259716033935546875, 0.498609006404876708984375),
+    vec3(-0.12248499691486358642578125, 0.8580210208892822265625, 0.498795986175537109375),
+    vec3(0.3590869903564453125, -0.461208999156951904296875, 0.8113830089569091796875),
+    vec3(0.49375998973846435546875, 0.3011539876461029052734375, 0.81578600406646728515625),
+    vec3(0.81221401691436767578125, 0.3014790117740631103515625, 0.4994179904460906982421875),
+    vec3(0.02420300059020519256591796875, 0.04003100097179412841796875, 0.998905003070831298828125),
+    vec3(-0.76869297027587890625, 0.3992809951305389404296875, 0.499684989452362060546875),
+    vec3(-0.24715299904346466064453125, -0.51847898960113525390625, 0.81859302520751953125),
+    vec3(0.645358979701995849609375, -0.578622996807098388671875, 0.4987060129642486572265625),
+    vec3(0.13313700258731842041015625, -0.25426399707794189453125, 0.9579269886016845703125),
+    vec3(0.0320929996669292449951171875, 0.577058970928192138671875, 0.816071987152099609375));
+
+layout(set = 0, binding = 25, std140) uniform FrameParameters
+{
+    vec4 SVO_FrameIdByte;
+    vec4 SvoParamsRT;
+    vec4 CV_SunLightDir;
+    mat4 SVO_ViewProj;
+    vec4 SVO_CamPos;
+    vec4 SVO_DepthTargetRes;
+    vec4 SVO_FrustumTR;
+    vec4 SVO_curVisAreaAmbient;
+    vec4 SvoParamsMisc;
+    vec4 PS_NearFarClipDist;
+    vec4 SVO_ScreenSize;
+    mat3x4 SVO_ReprojectionMatrix;
+    vec4 SvoParamsDiffuse;
+    vec4 SvoParamsCommon;
+    vec4 SVO_FrustumTL;
+    vec4 ScreenResolution;
+    vec4 CV_WorldViewPosition;
+    vec4 SVO_FrustumBL;
+    vec4 SVO_ProjRatio;
+    vec4 SVO_RTDebugView;
+    vec4 SvoParamsMisc4;
+    vec4 SvoParamsInject;
+} frame;
+
+layout(set = 0, binding = 4) uniform sampler pointSampler;
+layout(set = 0, binding = 7) uniform sampler linearSampler;
+layout(set = 0, binding = 14) uniform texture2D depthTexture;
+layout(set = 0, binding = 15) uniform texture2D normalTexture;
+layout(set = 0, binding = 19) uniform texture2D depthTextureSST;
+layout(set = 0, binding = 9) uniform texture2D sceneColorTexture;
+layout(set = 0, binding = 0, rgba32f) uniform writeonly image2D gOutput0;
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D gOutput1;
+layout(set = 0, binding = 2, rgba32f) uniform writeonly image2D gOutput2;
+layout(set = 0, binding = 3, rgba32f) uniform writeonly image2D gOutput3;
+layout(set = 0, binding = 17) uniform accelerationStructureEXT sceneBVH;
+
+struct InstanceProperties
+{
+    uint baseNonOpaqueIndexOffset;
+};
+
+struct MaterialInfo
+{
+    uint albedoTexIndex;
+    uint normalTexIndex;
+    uint specularTexIndex;
+    uint detailTexIndex;
+    uint bumpDiffuseTexIndex;
+    uint decalOverlayTexIndex;
+    uint emmitanceIndex;
+    uint customTexIndex;
+    uint customSecondaryTexIndex;
+    uint subsurfaceTexIndex;
+    uint opacityTexIndex;
+    vec2 texOffset;
+    vec2 texScale;
+    uint shadingModel;
+    float specularColorLuminance;
+    float emissiveStrength;
+    float specularShineness;
+    vec4 diffuseColor;
+    float opacity;
+    float alphaTestRef;
+    float SpecMapChannelR;
+    float SpecMapChannelG;
+    float SpecMapChannelB;
+    float GlossMapChannelB;
+    float GlossFromDiffuseAmount;
+    float GlossFromDiffuseContrast;
+    float GlossFromDiffuseBrightness;
+    float GlossFromDiffuseOffset;
+    float BlendFactor;
+    float BlendLayer2Tiling;
+    float BlendFalloff;
+    float BlendLayer2Specular;
+    float FresnelBias;
+    float FresnelScale;
+    vec4 DirtTint;
+    float DirtStrength;
+    float DirtGlossFactor;
+    float DirtMapAlphaInfluence;
+    float DirtTiling;
+};
+
+struct Vertex
+{
+    vec3 pos;
+    uint matIdx;
+    vec4 tangent;
+    vec4 bitangent;
+    vec4 color;
+    vec2 texCoord;
+};
+
+layout(set = 0, binding = 18, scalar) uniform InstanceBuffer
+{
+    InstanceProperties instanceProp[8192];
+} instancesProps;
+
+layout(set = 0, binding = 16, scalar) readonly buffer MaterialBuffer
+{
+    MaterialInfo materials[];
+} materialBuffer;
+
+layout(set = 0, binding = 32, scalar) readonly buffer MeshBuffer
+{
+    Vertex vertices[];
+} meshes[];
+
+layout(set = 0, binding = 11) uniform texture2D geomPool_TTex0;
+layout(set = 0, binding = 12) uniform texture2D geomPool_TTex1;
+layout(set = 0, binding = 13) uniform texture2D geomPool_TTex2;
+
+vec2 atlasUVFromIndex(int localIdx, vec2 uv)
+{
+    int tileX = localIdx >> 5;
+    int tileY = localIdx & 31;
+    return vec2(0.03125) * (fract(uv) + vec2(float(tileX), float(tileY)));
+}
+
+vec4 sampleAtlasRaw(int texIdx, vec2 uv, vec4 fallback)
+{
+    if (texIdx < 0)
+        return fallback;
+    int pool = texIdx >> 10;
+    vec2 coord = atlasUVFromIndex(texIdx & 1023, uv);
+    if (pool == 0)
+        return textureLod(sampler2D(geomPool_TTex0, linearSampler), coord, 0.0);
+    else if (pool == 1)
+        return textureLod(sampler2D(geomPool_TTex1, linearSampler), coord, 0.0);
+    else
+        return textureLod(sampler2D(geomPool_TTex2, linearSampler), coord, 0.0);
+}
+
+vec4 sampleAtlasSrgb(int texIdx, vec2 uv, vec4 fallback)
+{
+    if (texIdx < 0)
+        return fallback;
+    vec4 raw = sampleAtlasRaw(texIdx, uv, fallback);
+    return vec4(pow(raw.xyz, vec3(2.2002201080322265625)), raw.w);
+}
+
+// Decode Crysis 3 stereographic normal + smoothness packed in normalTexture.
+// Returns vec4(worldNormal.xyz, signedSmoothness).
+vec4 decodeNormalAndSmoothness(vec4 nRaw)
+{
+    vec3 nDec = (nRaw.xyz * 2.0) - vec3(1.0);
+    float denom = 2.0 / (1.0 + clamp(dot(nDec.xy, nDec.xy), 0.0, 1.0));
+    vec2 xy = nDec.xy * denom;
+    vec2 zw = vec2(denom - 1.0, nDec.z);
+    vec2 zwSigned = mix(-zw, zw, bvec2(nDec.z > 0.0));
+    return vec4(xy, zwSigned.x, zwSigned.y);
+}
+
+void main()
+{
+    // 4x4 tile swizzle per 16-lane wave inside the 16x8 workgroup (8 SIMD16 waves co-located on 1 Xe2 Xe-core).
+    uint sub = gl_LocalInvocationIndex >> 4u;
+    uint lane = gl_LocalInvocationIndex & 15u;
+    uvec2 localCoord = uvec2(((sub & 3u) << 2u) | (lane & 3u), ((sub >> 2u) << 2u) | (lane >> 2u));
+    uvec2 launchPixel = gl_WorkGroupID.xy * uvec2(16u, 8u) + localCoord;
+    if (launchPixel.x >= LAUNCH_W || launchPixel.y >= LAUNCH_H)
+        return;
+
+    ivec2 halfResAxes = ivec2(greaterThan(frame.SVO_DepthTargetRes.zw, vec2(1.0)));
+    bool halfResX = halfResAxes.x != 0;
+    bool halfResY = halfResAxes.y != 0;
+    ivec2 checkerOffset;
+    if (halfResX && (!halfResY))
+        checkerOffset = ivec2(int(frame.SVO_FrameIdByte.x) & 1, 0);
+    else if ((!halfResX) && halfResY)
+        checkerOffset = ivec2(0, int(frame.SVO_FrameIdByte.x) & 1);
+    else if (halfResX && halfResY)
+    {
+        int fi = int(frame.SVO_FrameIdByte.x);
+        checkerOffset = ivec2(fi & 1, (fi / 2) & 1);
+    }
+    else
+        checkerOffset = ivec2(0);
+
+    uvec2 scaledPixel = uvec2(halfResX ? (launchPixel.x * 2u) : launchPixel.x,
+                              halfResY ? (launchPixel.y * 2u) : launchPixel.y);
+    uvec2 outputPixel = scaledPixel + uvec2(checkerOffset);
+    vec2 screenUV = (vec2(outputPixel) + vec2(0.5)) * frame.SVO_ScreenSize.zw;
+
+    // Fetch center normal + smoothness + translucency first so non-reflective pixels exit early.
+    vec4 normalSample = textureLod(sampler2D(normalTexture, pointSampler), screenUV, 0.0);
+    vec4 decodedN = decodeNormalAndSmoothness(normalSample);
+    float translucency = (normalSample.w * 4.0) * frame.SvoParamsMisc.z;
+    float smoothness = pow(clamp(decodedN.w * frame.SVO_CamPos.w, 0.0, 1.0), frame.SVO_RTDebugView.w);
+    if (!((smoothness > frame.SvoParamsRT.z) && (translucency == 0.0)))
+    {
+        imageStore(gOutput0, ivec2(outputPixel), vec4(0.0));
+        imageStore(gOutput1, ivec2(outputPixel), vec4(0.0));
+        imageStore(gOutput2, ivec2(outputPixel), vec4(0.0));
+        return;
+    }
+
+    float centerDepth = textureLod(sampler2D(depthTexture, pointSampler), screenUV, 0.0).x;
+
+    vec3 frustumRay = (frame.SVO_FrustumTL.xyz * ((1.0 - screenUV.x) - screenUV.y)) +
+                      ((frame.SVO_FrustumTR.xyz * screenUV.x) + (frame.SVO_FrustumBL.xyz * screenUV.y));
+    vec4 cameraPos = frame.CV_WorldViewPosition;
+    vec3 worldPos = (frustumRay * centerDepth) + cameraPos.xyz;
+    float cameraDist = length(worldPos - cameraPos.xyz);
+    vec3 viewDir = normalize(frustumRay);
+    vec3 surfaceNormal = normalize(decodedN.xyz - (viewDir * clamp(dot(viewDir, decodedN.xyz), 0.0, 1.0)));
+    vec3 idealRefl = normalize(reflect(viewDir, surfaceNormal));
+
+    vec3 rayDir;
+    float spread = frame.SVO_curVisAreaAmbient.w;
+    if (spread > 0.0)
+    {
+        int sampleIdx =
+            int(fract(52.98291778564453125 *
+                      fract(dot((screenUV * frame.SVO_ScreenSize.xy) +
+                                    (vec2(32.66500091552734375, 11.81499958038330078125) * (frame.SVO_FrameIdByte.x * 2.0)),
+                                vec2(0.067110560834407806396484375, 0.005837149918079376220703125)))) *
+                32.0) &
+            31;
+        vec3 hemi = kHemisphereSamples[sampleIdx];
+        float hemiZ = hemi.z - frame.SvoParamsCommon.y;
+        int rotIdx = ((int(frame.SVO_FrameIdByte.x) / max(1 + halfResAxes.x, 1 + halfResAxes.y)) / 2) & 3;
+        vec3 rotatedHemi;
+        if (rotIdx == 1)
+            rotatedHemi = vec3(-hemi.y, hemi.x, hemiZ);
+        else if (rotIdx == 2)
+            rotatedHemi = vec3(-hemi.x, -hemi.y, hemiZ);
+        else if (rotIdx == 3)
+            rotatedHemi = vec3(hemi.y, -hemi.x, hemiZ);
+        else
+            rotatedHemi = vec3(hemi.xy, hemiZ);
+
+        float rz = idealRefl.z;
+        vec3 scattered;
+        if (rz > (-0.999000012874603271484375))
+        {
+            float denom = 1.0 + rz;
+            float invDenom = 1.0 / denom;
+            float ry = idealRefl.y;
+            float rx = idealRefl.x;
+            float crossTerm = ((-1.0 / denom) * ry) * rx;
+            mat3 rotMat = mat3(
+                vec3(((invDenom * ry) * ry) + rz, crossTerm, -rx),
+                vec3(crossTerm, ((invDenom * rx) * rx) + rz, -ry),
+                vec3(rx, ry, rz));
+            scattered = normalize(rotMat * normalize(rotatedHemi));
+        }
+        else
+        {
+            scattered = normalize(vec3(rotatedHemi.xy, -rotatedHemi.z));
+        }
+        rayDir = normalize((((scattered - idealRefl) * clamp(0.949999988079071044921875 - smoothness, 0.0, 1.0)) * spread) +
+                           idealRefl);
+    }
+    else
+    {
+        rayDir = normalize(idealRefl);
+    }
+
+    vec3 rayOrigin = worldPos - (viewDir * 0.039999999105930328369140625);
+
+    // Screen-space reflection (SSR) pass (exact match to Crysis 3 RayGenerationNV in default mode).
+    // In FAST_MODE, preserve full SSR on first-person weapon / near-camera geometry (cameraDist <= 2.5 m),
+    // while skipping low-weight rough/grazing SSR and halving march steps on distant world pixels (which fall through to BVH).
+    bool nearCameraSsr = (cameraDist <= 2.5);
+    uint ssrStepCap = ((FAST_MODE != 0u) && (!nearCameraSsr)) ? (SSR_STEPS >> 1u) : SSR_STEPS;
+    float ssrMinFade = ((FAST_MODE != 0u) && (!nearCameraSsr)) ? 0.25 : 0.00999999977648258209228515625;
+    float ssrMaxDepth = ((FAST_MODE != 0u) && (!nearCameraSsr)) ? 18.0 : 28.0;
+    if ((ssrStepCap > 0u) && (frame.SvoParamsDiffuse.z > 0.0) && (frame.SvoParamsMisc4.y < cameraDist) && (centerDepth < 1.0))
+    {
+        float ssrFade = clamp(dot(viewDir, rayDir) + 0.5, 0.0, 1.0) *
+                        clamp((0.949999988079071044921875 - smoothness) * 20.0, 0.0, 1.0);
+        if (ssrFade >= ssrMinFade)
+        {
+            vec4 clipPos = vec4(rayOrigin, 1.0) * frame.SVO_ViewProj;
+            vec2 orgUV = (vec2(clipPos.x, -clipPos.y) * (0.5 / clipPos.w)) + vec2(0.5);
+            float stepNoise = fract(52.98291778564453125 *
+                                    fract(dot(((orgUV * frame.SVO_ScreenSize.xy) * 11.0) +
+                                                  (vec2(32.66500091552734375, 11.81499958038330078125) * frame.SVO_FrameIdByte.y),
+                                              vec2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+            // Bit-exact early-out: borderFade <= 1.0 always, so if ssrFade <= stepNoise then
+            // (ssrFade * borderFade) > stepNoise can NEVER pass at the end of the 32-step march.
+            if (ssrFade > stepNoise)
+            {
+                vec4 clipDir = vec4(rayDir, 0.0) * frame.SVO_ViewProj;
+                vec4 offClip = clipPos - (clipDir * 0.0500000007450580596923828125);
+                vec2 offUV = (vec2(offClip.x, -offClip.y) * (0.5 / offClip.w)) + vec2(0.5);
+                vec2 dOrgUV = abs(orgUV - offUV);
+                float stepLen = (0.0500000007450580596923828125 * 0.03125) / max(dOrgUV.x, dOrgUV.y);
+                float stepJitter = mix(1.0, stepNoise, mix(0.3499999940395355224609375, 0.0500000007450580596923828125, smoothness));
+
+                vec2 prevUV = orgUV;
+                float traveled = 0.0;
+                float prevErr = -1.0;
+                float nearFarY = frame.PS_NearFarClipDist.y;
+                float projRatioX = frame.SVO_ProjRatio.x;
+                float projRatioYFar = frame.SVO_ProjRatio.y * nearFarY;
+
+                [[dont_unroll]] for (int stepIdx = 0; stepIdx < int(ssrStepCap); stepIdx++)
+                {
+                    float dt = stepLen * stepJitter;
+                    vec4 nextClip = clipPos + (clipDir * dt);
+                    float nextDist = traveled + dt;
+                    float invW = 1.0 / nextClip.w;
+                    vec3 nextNdc = nextClip.xyz * invW;
+                    vec2 nextUV = (vec2(nextNdc.x, -nextNdc.y) * 0.5) + vec2(0.5);
+                    float nextZ = nextNdc.z;
+                    if (nextUV.x < 0.0 || nextUV.x > 1.0 || nextUV.y < 0.0 || nextUV.y > 1.0 || nextZ < 0.0 || nextZ > 1.0)
+                        break;
+
+                    // Check max SSR distance BEFORE fetching depthTexture so exiting rays skip a wasted sample.
+                    float rayDepth = projRatioYFar / (nextZ - projRatioX);
+                    if (rayDepth > ssrMaxDepth)
+                        break;
+
+                    float sceneDepth = textureLod(sampler2D(depthTexture, linearSampler), nextUV, 0.0).x * nearFarY;
+                    vec2 dUV = abs(nextUV - prevUV);
+                    float nextStep = min((dt * 0.03125) / max(dUV.x, dUV.y), sceneDepth * 0.20000000298023223876953125);
+                    float curErr = rayDepth - sceneDepth;
+                    // Since rayDepth <= 28.0 < 32.0, min(rayDepth, (rayDepth-32)*0.75+32) == rayDepth identically.
+                    if (curErr > 0.0 && curErr < ((nextStep + 0.0199999995529651641845703125) * 1.25))
+                    {
+                        vec2 refinedUV = mix(nextUV, prevUV, vec2(clamp(curErr / (curErr - prevErr), 0.0, 1.0)));
+
+                        // Check screen-edge dither BEFORE fetching refined normal, depth, SST depth, and scene color.
+                        vec2 edgeVec = clamp(((vec2(0.5) - abs(refinedUV - vec2(0.5))) * 15.0) /
+                                                 vec2(0.001000000047497451305389404296875 + abs(dot(viewDir, surfaceNormal))),
+                                             vec2(0.0), vec2(1.0));
+                        float edgeMin = min(edgeVec.x, edgeVec.y);
+                        float edgeNoise = fract(52.98291778564453125 *
+                                                fract(dot((screenUV * frame.SVO_ScreenSize.xy) +
+                                                              (vec2(32.66500091552734375, 11.81499958038330078125) * frame.SVO_FrameIdByte.x),
+                                                          vec2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+                        if (((edgeMin * edgeMin) * (3.0 - (2.0 * edgeMin))) >= (edgeNoise * edgeNoise))
+                        {
+                            vec3 refinedNormal = decodeNormalAndSmoothness(textureLod(sampler2D(normalTexture, linearSampler), refinedUV, 0.0)).xyz;
+                            if (dot(refinedNormal, -rayDir) > (rayDepth * (-0.001000000047497451305389404296875)))
+                            {
+                                float refinedDepth = textureLod(sampler2D(depthTexture, linearSampler), refinedUV, 0.0).x;
+                                vec3 reproj = vec4(refinedUV, 1.0, 1.0 / refinedDepth) * frame.SVO_ReprojectionMatrix;
+                                vec2 reprojUV = reproj.xy / vec2(reproj.z);
+                                vec2 border = abs(reprojUV - vec2(0.5)) * 2.0;
+                                float borderFade =
+                                    smoothstep(0.0, 1.0,
+                                               (1.0 - clamp((border.x - 0.800000011920928955078125) * 5.000000476837158203125, 0.0, 1.0)) *
+                                                   (1.0 - clamp((border.y - 0.800000011920928955078125) * 5.000000476837158203125, 0.0, 1.0)));
+                                if ((ssrFade * borderFade) > stepNoise)
+                                {
+                                    if (abs((refinedDepth / textureLod(sampler2D(depthTextureSST, linearSampler), reprojUV, 0.0).x) - 1.0) <
+                                        0.100000001490116119384765625)
+                                    {
+                                        vec3 rgb = min(textureLod(sampler2D(sceneColorTexture, linearSampler), reprojUV, 0.0).xyz, vec3(20.0));
+                                        float energy = length(rgb);
+                                        float absHit = abs(nextDist);
+                                        float camHitDist = length(((rayOrigin + (rayDir * nextDist)) - (normalize(rayDir) * absHit)) - cameraPos.xyz);
+                                        imageStore(gOutput0, ivec2(outputPixel), vec4(rayDir * energy, energy));
+                                        imageStore(gOutput1, ivec2(outputPixel), vec4(rgb, centerDepth + (camHitDist / (camHitDist + absHit))));
+                                        imageStore(gOutput2, ivec2(outputPixel), vec4(0.0));
+                                        imageStore(gOutput3, ivec2(outputPixel), vec4(0.0));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    prevUV = nextUV;
+                    traveled = nextDist;
+                    clipPos = nextClip;
+                    stepLen = nextStep;
+                    prevErr = curErr;
+                }
+            }
+        }
+    }
+
+    // Inline ray query BVH traversal (RAY_FLAGS = CullBackFacingTriangles [| SkipAABBsKHR], tMin = 0.0)
+    // Reload frame.SvoParamsRT.x / frame.CV_WorldViewPosition.xyz after traversal so fewer GRFs stay live across BVH.
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, sceneBVH, RAY_FLAGS, 0xFFu, rayOrigin, 0.0, rayDir, frame.SvoParamsRT.x);
+
+    float alphaDitherThresh =
+        (0.20000000298023223876953125 + (((outputPixel.x & 1u) != 0u) ? 0.20000000298023223876953125 : 0.0)) +
+        (((outputPixel.y & 1u) != 0u) ? 0.4000000059604644775390625 : 0.0);
+
+    while (rayQueryProceedEXT(query))
+    {
+        if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            // Geometry 0 is built with VK_GEOMETRY_OPAQUE_BIT_KHR (g0Flags=0x1), so RTU hardware auto-commits it
+            // and only non-opaque Geometry 1 (hitGroup == 1) enters the candidate loop.
+            uint meshIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)) & 8191u;
+            uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
+            uint v0 = (3u * primIdx) + instancesProps.instanceProp[meshIndex].baseNonOpaqueIndexOffset;
+            uint mIdx = nonuniformEXT(meshIndex);
+            uint matIdx = meshes[mIdx].vertices[v0].matIdx;
+
+            // Check material opacity first (skips back-face check + uv loads on dithered-out materials).
+            float matOpacity = materialBuffer.materials[matIdx].opacity;
+            if (matOpacity < alphaDitherThresh)
+                continue;
+
+            uint shadingModel = materialBuffer.materials[matIdx].shadingModel;
+            if ((shadingModel & (1u | 512u)) == 0u)
+            {
+                vec3 p0 = meshes[mIdx].vertices[v0].pos;
+                vec3 p1 = meshes[mIdx].vertices[v0 + 1u].pos;
+                vec3 p2 = meshes[mIdx].vertices[v0 + 2u].pos;
+                vec3 objRayDir = rayQueryGetIntersectionObjectRayDirectionEXT(query, false);
+                if (dot(objRayDir, cross(p0 - p1, p1 - p2)) > 0.0)
+                    continue;
+            }
+
+            int albedoIdx = int(materialBuffer.materials[matIdx].albedoTexIndex) - 1;
+            if (albedoIdx < 0)
+            {
+                rayQueryConfirmIntersectionEXT(query);
+                continue;
+            }
+            // Defer texCoord loads (offset +64, separate cache line from pos/matIdx) until alpha-test is actually needed.
+            vec2 uv0 = meshes[mIdx].vertices[v0].texCoord;
+            vec2 uv1 = meshes[mIdx].vertices[v0 + 1u].texCoord;
+            vec2 uv2 = meshes[mIdx].vertices[v0 + 2u].texCoord;
+            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, false);
+            vec2 texOff = materialBuffer.materials[matIdx].texOffset;
+            vec2 texScale = materialBuffer.materials[matIdx].texScale;
+            vec2 interpUV = ((uv0 * ((1.0 - bary.x) - bary.y)) + (uv1 * bary.x)) + (uv2 * bary.y);
+            float alpha = sampleAtlasRaw(albedoIdx, fract(interpUV + texOff) * texScale, vec4(0.0, 0.0, 0.0, 1.0)).w;
+            if ((alpha * matOpacity) >= alphaDitherThresh)
+                rayQueryConfirmIntersectionEXT(query);
+        }
+    }
+
+    // Miss shader (MissNV)
+    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT)
+    {
+        float maxDist = frame.SvoParamsRT.x;
+        imageStore(gOutput0, ivec2(outputPixel), vec4(rayDir, 4095.0));
+        imageStore(gOutput1, ivec2(outputPixel), vec4(1.0));
+        imageStore(gOutput2, ivec2(outputPixel), vec4((rayOrigin + (rayDir * maxDist)) - frame.CV_WorldViewPosition.xyz, 1.0));
+        imageStore(gOutput3, ivec2(outputPixel), vec4(rayDir, maxDist + 1.0));
+        return;
+    }
+
+    // Closest hit shader (ClosestHitNV)
+    uint committedHitGroup = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, true) +
+                             rayQueryGetIntersectionGeometryIndexEXT(query, true);
+    uint meshIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)) & 8191u;
+    uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
+    float hitT = rayQueryGetIntersectionTEXT(query, true);
+    float w0 = (1.0 - bary.x) - bary.y;
+
+    uint baseOff = (committedHitGroup == 1u) ? instancesProps.instanceProp[meshIndex].baseNonOpaqueIndexOffset : 0u;
+    uint v0 = (3u * primIdx) + baseOff;
+    uint v1 = v0 + 1u;
+    uint v2 = v0 + 2u;
+
+    // Fetch matIdx first so we can skip unused vertex attributes (e.g. vertex color when neither dirt/blend/tint uses it,
+    // texCoord when world-space UV is active, and tangent/bitangent interpolation when no normal map is bound).
+    uint mIdx = nonuniformEXT(meshIndex);
+    uint matIdx = meshes[mIdx].vertices[v0].matIdx;
+
+    uint shadingModel = materialBuffer.materials[matIdx].shadingModel;
+    vec2 matTexOffset = materialBuffer.materials[matIdx].texOffset;
+    vec2 matTexScale = materialBuffer.materials[matIdx].texScale;
+    uint matAlbedoTexIndex = materialBuffer.materials[matIdx].albedoTexIndex;
+    uint matNormalTexIndex = materialBuffer.materials[matIdx].normalTexIndex;
+    uint matSpecularTexIndex = materialBuffer.materials[matIdx].specularTexIndex;
+    uint matCustomTexIndex = materialBuffer.materials[matIdx].customTexIndex;
+    float matDirtStrength = materialBuffer.materials[matIdx].DirtStrength;
+
+    bool isWorldUV = (shadingModel & 16u) != 0u;
+    bool hasDirt = (matDirtStrength >= 0.0) && (matCustomTexIndex > 0u);
+    bool hasBlend = (shadingModel & 256u) != 0u;
+    bool isNegRefl = (shadingModel & 1u) != 0u;
+    bool needVertColor = hasDirt || hasBlend || ((((shadingModel & 32u) != 0u) || isWorldUV) && (!isNegRefl));
+
+    int albedoIdx = int(matAlbedoTexIndex) - 1;
+    int normalIdx = int(matNormalTexIndex) - 1;
+    int specIdx = int(matSpecularTexIndex) - 1;
+
+    vec2 baseUV;
+    if (isWorldUV)
+    {
+        baseUV = ((rayOrigin + (rayDir * hitT)) * vec3(0.25)).xy;
+    }
+    else
+    {
+        vec2 uv0 = meshes[mIdx].vertices[v0].texCoord;
+        vec2 uv1 = meshes[mIdx].vertices[v1].texCoord;
+        vec2 uv2 = meshes[mIdx].vertices[v2].texCoord;
+        baseUV = ((uv0 * w0) + (uv1 * bary.x)) + (uv2 * bary.y);
+    }
+
+    vec4 vertColor = vec4(1.0);
+    if (needVertColor)
+    {
+        vec4 c0 = meshes[mIdx].vertices[v0].color;
+        vec4 c1 = meshes[mIdx].vertices[v1].color;
+        vec4 c2 = meshes[mIdx].vertices[v2].color;
+        vertColor = ((c0 * w0) + (c1 * bary.x)) + (c2 * bary.y);
+    }
+
+    vec3 objNormal;
+    vec3 interpT = vec3(0.0);
+    vec3 interpB = vec3(0.0);
+    {
+        vec4 t0 = meshes[mIdx].vertices[v0].tangent;
+        vec4 t1 = meshes[mIdx].vertices[v1].tangent;
+        vec4 t2 = meshes[mIdx].vertices[v2].tangent;
+        vec4 b0 = meshes[mIdx].vertices[v0].bitangent;
+        vec4 b1 = meshes[mIdx].vertices[v1].bitangent;
+        vec4 b2 = meshes[mIdx].vertices[v2].bitangent;
+        objNormal = ((normalize(cross(t0.xyz, b0.xyz) * t0.w) * w0) +
+                     (normalize(cross(t1.xyz, b1.xyz) * t1.w) * bary.x)) +
+                    (normalize(cross(t2.xyz, b2.xyz) * t2.w) * bary.y);
+        if (normalIdx >= 0)
+        {
+            interpT = ((t0.xyz * w0) + (t1.xyz * bary.x)) + (t2.xyz * bary.y);
+            interpB = ((b0.xyz * w0) + (b1.xyz * bary.x)) + (b2.xyz * bary.y);
+        }
+    }
+
+    vec2 matUV = fract(baseUV + matTexOffset) * matTexScale;
+
+    vec4 albedoTex;
+    vec4 normalTex;
+    vec4 specTex;
+    if ((uint(albedoIdx) | uint(normalIdx) | uint(specIdx)) < 1024u)
+    {
+        vec4 albedoRaw = textureLod(sampler2D(geomPool_TTex0, linearSampler), atlasUVFromIndex(albedoIdx, matUV), 0.0);
+        normalTex = textureLod(sampler2D(geomPool_TTex0, linearSampler), atlasUVFromIndex(normalIdx, matUV), 0.0);
+        vec4 specRaw = textureLod(sampler2D(geomPool_TTex0, linearSampler), atlasUVFromIndex(specIdx, matUV), 0.0);
+        albedoTex = vec4(pow(albedoRaw.xyz, vec3(2.2002201080322265625)), albedoRaw.w);
+        specTex = vec4(pow(specRaw.xyz, vec3(2.2002201080322265625)), specRaw.w);
+    }
+    else
+    {
+        albedoTex = sampleAtlasSrgb(albedoIdx, matUV, vec4(0.0, 0.0, 0.0, 1.0));
+        normalTex = sampleAtlasRaw(normalIdx, matUV, vec4(0.5, 0.5, 1.0, 1.0));
+        specTex = sampleAtlasSrgb(specIdx, matUV, vec4(1.0));
+    }
+
+    float gloss = normalTex.w * max(0.00999999977648258209228515625, materialBuffer.materials[matIdx].specularShineness);
+    vec4 specColor;
+    if (matSpecularTexIndex > 0u)
+    {
+        if ((shadingModel & 128u) != 0u)
+            gloss *= specTex.w;
+        gloss *= mix(1.0, specTex.z, materialBuffer.materials[matIdx].GlossMapChannelB);
+        vec3 chanMask = vec3(materialBuffer.materials[matIdx].SpecMapChannelR,
+                             materialBuffer.materials[matIdx].SpecMapChannelG,
+                             materialBuffer.materials[matIdx].SpecMapChannelB);
+        vec3 mappedSpec = mix(specTex.xyz, vec3(clamp(dot(specTex.xyz, chanMask), 0.0, 1.0)),
+                              vec3(clamp(dot(chanMask, vec3(1.0)), 0.0, 1.0)));
+        specColor = vec4(mappedSpec, specTex.w);
+    }
+    else
+    {
+        if ((shadingModel & 64u) != 0u)
+        {
+            specColor = vec4(albedoTex.w);
+        }
+        else
+        {
+            float glossFromDiff = clamp(
+                mix(0.5,
+                    clamp(dot(albedoTex.xyz, vec3(materialBuffer.materials[matIdx].GlossFromDiffuseBrightness)) +
+                              materialBuffer.materials[matIdx].GlossFromDiffuseOffset,
+                          0.0, 1.0),
+                    materialBuffer.materials[matIdx].GlossFromDiffuseContrast),
+                0.0, 1.0);
+            specColor = mix(specTex, vec4(glossFromDiff), vec4(materialBuffer.materials[matIdx].GlossFromDiffuseAmount));
+        }
+    }
+
+    vec4 curAlbedo = albedoTex;
+    vec4 curSpec = specColor;
+
+    if (hasDirt)
+    {
+        int dirtIdx = int(matCustomTexIndex) - 1;
+        vec2 dirtUV = fract((baseUV * materialBuffer.materials[matIdx].DirtTiling) + matTexOffset) * matTexScale;
+        vec4 dirtTex = sampleAtlasSrgb(dirtIdx, dirtUV, vec4(0.5, 0.5, 1.0, 1.0));
+        vec4 dirtW = vec4((matDirtStrength * mix(1.0, dirtTex.w, materialBuffer.materials[matIdx].DirtMapAlphaInfluence)) *
+                          (1.0 - vertColor.w));
+        curSpec = mix(curSpec, curSpec * materialBuffer.materials[matIdx].DirtGlossFactor, dirtW);
+        curAlbedo = mix(curAlbedo, dirtTex * materialBuffer.materials[matIdx].DirtTint, dirtW);
+    }
+
+    if (hasBlend)
+    {
+        int layer2Idx = int(matCustomTexIndex) - 1;
+        vec2 layer2UV = fract((baseUV * materialBuffer.materials[matIdx].BlendLayer2Tiling) + matTexOffset) * matTexScale;
+        vec4 layer2Tex = sampleAtlasSrgb(layer2Idx, layer2UV, vec4(0.5, 0.5, 1.0, 1.0));
+
+        int maskIdx = int(materialBuffer.materials[matIdx].opacityTexIndex) - 1;
+        vec4 maskTex = sampleAtlasSrgb(maskIdx, matUV, vec4(0.5, 0.5, 1.0, 1.0));
+
+        float blendW = clamp(pow((vertColor.w * maskTex.x) * (1.0 + materialBuffer.materials[matIdx].BlendFactor),
+                                 materialBuffer.materials[matIdx].BlendFalloff),
+                             0.0, 1.0);
+        curAlbedo = vec4(mix(curAlbedo.xyz, layer2Tex.xyz, vec3(blendW)), curAlbedo.w);
+        float layer2Spec = materialBuffer.materials[matIdx].BlendLayer2Specular;
+        if (layer2Spec >= 0.0)
+            curSpec = mix(curSpec, vec4(layer2Spec), vec4(blendW));
+        else
+            curSpec = mix(curSpec, vec4(layer2Tex.w) * materialBuffer.materials[matIdx].specularColorLuminance, vec4(blendW));
+    }
+
+    mat3x4 o2wT = transpose(rayQueryGetIntersectionObjectToWorldEXT(query, true));
+    vec3 worldNormal;
+    if (normalIdx < 0)
+    {
+        worldNormal = normalize(normalize(objNormal) * mat3(o2wT[0].xyz, o2wT[1].xyz, o2wT[2].xyz));
+    }
+    else
+    {
+        vec3 tsNormal = (normalTex.xyz * 2.0) - vec3(1.0);
+        worldNormal =
+            normalize(normalize(mat3(interpT, interpB, objNormal) * tsNormal) * mat3(o2wT[0].xyz, o2wT[1].xyz, o2wT[2].xyz));
+    }
+    if (!(worldNormal.z < 2.0))
+        worldNormal = vec3(0.0);
+
+    float specLum = dot(curSpec.xyz, vec3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+    ivec2 fresnelQ = clamp(
+        ivec2(sqrt(sqrt(max(vec2(0.0), vec2(specLum * materialBuffer.materials[matIdx].FresnelBias,
+                                            specLum * materialBuffer.materials[matIdx].FresnelScale)))) *
+              63.0),
+        ivec2(0), ivec2(63));
+    float packedFresnel = float(fresnelQ.x + (fresnelQ.y * 64));
+    if (isNegRefl)
+        packedFresnel = -packedFresnel;
+
+    vec3 emissiveNormal =
+        worldNormal * (1.0 + ((materialBuffer.materials[matIdx].emissiveStrength * 0.100000001490116119384765625) * albedoTex.w));
+
+    vec3 tintColor = isWorldUV ? pow(vertColor.xyz, vec3(1.7999999523162841796875)) : vertColor.xyz;
+
+    vec3 outAlbedo = (curAlbedo.xyz * materialBuffer.materials[matIdx].diffuseColor.xyz) *
+                     mix(vec3(1.0), tintColor, bvec3((((shadingModel & 32u) != 0u) || isWorldUV) && (!isNegRefl)));
+    float outSmoothness = max(0.00999999977648258209228515625, clamp(gloss, 0.0, 1.0));
+
+    float absT = abs(hitT);
+    uvec2 hitLaunchPixel = uvec2((frame.SVO_DepthTargetRes.z > 1.0) ? (outputPixel.x >> 1u) : outputPixel.x,
+                                 (frame.SVO_DepthTargetRes.w > 1.0) ? (outputPixel.y >> 1u) : outputPixel.y);
+    float hitOutDepth =
+        textureLod(sampler2D(depthTexture, linearSampler), vec2(hitLaunchPixel) / frame.ScreenResolution.xy, 0.0).x;
+    imageStore(gOutput0, ivec2(outputPixel), vec4(emissiveNormal, packedFresnel));
+    imageStore(gOutput1, ivec2(outputPixel), vec4(outAlbedo, hitOutDepth));
+    imageStore(gOutput2, ivec2(outputPixel), vec4((rayOrigin + (rayDir * absT)) - frame.CV_WorldViewPosition.xyz, outSmoothness));
+    imageStore(gOutput3, ivec2(outputPixel), vec4(rayDir, absT));
+}

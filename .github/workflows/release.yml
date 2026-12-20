@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Vulkan SDK
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: latest
+          cache: true
+
+      - name: Verify Build Tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Write-Host "VULKAN_SDK=$env:VULKAN_SDK"
+          & "$env:VULKAN_SDK\Bin\glslangValidator.exe" --version
+          & "$env:VULKAN_SDK\Bin\spirv-val.exe" --version
+
+      - name: Configure and Build (x64 Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --parallel
+
+      - name: Package Release Archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'dev' }
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+
+          $games = @(
+            @{ Dir = 'crysis1'; Name = 'Crysis1' }
+            @{ Dir = 'crysis2'; Name = 'Crysis2' }
+            @{ Dir = 'crysis3'; Name = 'Crysis3' }
+          )
+
+          $checksumLines = @()
+          foreach ($g in $games) {
+            $stage = Join-Path 'release' $g.Name
+            New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+            $dll = Join-Path "build\$($g.Dir)\Release" 'version.dll'
+            Copy-Item $dll $stage
+            Copy-Item "$($g.Dir)\README.md" $stage
+            Copy-Item 'LICENSE' $stage
+
+            $dllHash = (Get-FileHash $dll -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$dllHash  $($g.Name)/version.dll"
+
+            $zipPath = "release\ArcRT-$($g.Name)-$tag.zip"
+            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+            $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$zipHash  ArcRT-$($g.Name)-$tag.zip"
+          }
+
+          $checksumLines | Set-Content -Path 'release\SHA256SUMS.txt' -Encoding ascii
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArcRT-Release-Packages
+          path: |
+            release/*.zip
+            release/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/*.zip
+            release/SHA256SUMS.txt

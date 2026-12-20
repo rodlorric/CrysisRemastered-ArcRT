@@ -1,0 +1,531 @@
+// Crysis Remastered: ray query replacement for the game's Vulkan RT reflection pass.
+// Key optimizations over the direct translation (mathematically identical; <= 1-ULP FMA/sqrt rounding):
+//  - Remaps gl_LocalInvocationIndex inside each 8x8 workgroup so each 16-lane wave covers a 4x4 square tile.
+//  - Early-outs skipReflection pixels before depth/normal fetches and frustum/reflection math.
+//  - Removes dead 3x3 normal loop (9 -> 1 fetch), duplicate depth fetches, and unused ray-distance math.
+//  - Rolls the 32-step SSR loop with [[dont_unroll]] + precomputed kSsrStepFactor[32] (halving GPU instruction count)
+//    and replaces pow(x, 0.25) / pow(x, 2.0) with sqrt(sqrt(x)) / x * x.
+//  - Replaces texture-pool subtraction loops with bit shift/mask (`>> 10` / `& 1023`) and caches MaterialInfo.
+//  - Schedules critical-path UV/material/depth fetches first, uses a branchless pool-0 fast path when all three
+//    material textures are in pool 0, and overlaps tangent/bitangent/vertex-color loads behind texture latency.
+//  - Optional SSR_STEPS specialization constant (32 by default, 16 in ARCRT_FAST_MODE=1; exits fall through to BVH).
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+layout(constant_id = 0) const uint LAUNCH_W = 1u;
+layout(constant_id = 1) const uint LAUNCH_H = 1u;
+// Screen-space reflection march cap: 32 (exact) by default, 16 in ARCRT_FAST_MODE=1.
+// Rays that exit SSR fall through to hardware BVH ray tracing.
+layout(constant_id = 2) const uint SSR_STEPS = 32u;
+// Ray flags for rayQueryInitializeEXT: 0u by default, or 512u (gl_RayFlagsSkipAABBsKHR)
+// when VK_KHR_ray_tracing_maintenance1 is available.
+layout(constant_id = 3) const uint RAY_FLAGS = 0u;
+
+// Precomputed 0.001953125 * (2.0 + pow(float(stepIndex), 1.5) * 0.19) for the rolled 32-step SSR loop.
+const float kSsrStepFactor[32] = float[](
+    0.00390625, 0.00427734386, 0.00495547056, 0.00583459763, 0.006875, 0.00805509184, 0.00935935136, 0.010775933,
+    0.0122954249, 0.0139101567, 0.0156137291, 0.0174006689, 0.0192662533, 0.0212063622, 0.0232173707, 0.0252960511,
+    0.0274395235, 0.0296451841, 0.0319106877, 0.0342339091, 0.0366129093, 0.0390459038, 0.0415312499, 0.044067435,
+    0.0466530472, 0.0492867902, 0.0519674458, 0.0546938665, 0.0574649982, 0.060279835, 0.0631374419, 0.0660369322);
+
+const vec3 hemisphereSamples[32] = vec3[](
+    vec3(-0.514748, 0.006141, 0.857319), vec3(-0.27577, 0.575362, 0.770006), vec3(-0.487942, -0.715888, 0.499417),
+    vec3(0.182432, 0.305623, 0.934512), vec3(-0.709537, -0.497218, 0.49933), vec3(-0.860221, 0.102215, 0.499571),
+    vec3(0.651737, 0.035315, 0.757623), vec3(0.338329, 0.00101, 0.941027), vec3(-0.177061, -0.197774, 0.964124),
+    vec3(-0.471412, 0.315434, 0.823573), vec3(0.401678, -0.768106, 0.498667), vec3(0.189434, 0.845846, 0.498658),
+    vec3(0.654661, 0.568052, 0.498734), vec3(0.603986, -0.270087, 0.749836), vec3(0.105411, -0.860405, 0.49859),
+    vec3(0.060161, -0.552618, 0.83126), vec3(0.344082, 0.576901, 0.740805), vec3(-0.203322, -0.842008, 0.499683),
+    vec3(-0.159696, 0.289043, 0.943902), vec3(-0.757429, -0.189749, 0.624738), vec3(-0.468673, -0.301059, 0.830487),
+    vec3(-0.579856, 0.644326, 0.498609), vec3(-0.122485, 0.858021, 0.498796), vec3(0.359087, -0.461209, 0.811383),
+    vec3(0.49376, 0.301154, 0.815786), vec3(0.812214, 0.301479, 0.499418), vec3(0.024203, 0.040031, 0.998905),
+    vec3(-0.768693, 0.399281, 0.499685), vec3(-0.247153, -0.518479, 0.818593), vec3(0.645359, -0.578623, 0.498706),
+    vec3(0.133137, -0.254264, 0.957927), vec3(0.032093, 0.577059, 0.816072));
+
+layout(set = 0, binding = 25, std140) uniform FrameParameters
+{
+    vec4 SVO_FrameIdByte;
+    vec4 SvoParamsRT;
+    vec4 CV_SunLightDir;
+    mat4 SVO_ViewProj;
+    vec4 SVO_CamPos;
+    vec4 SVO_DepthTargetRes;
+    vec4 SVO_FrustumTR;
+    vec4 SVO_curVisAreaAmbient;
+    vec4 SvoParamsMisc;
+    vec4 PS_NearFarClipDist;
+    vec4 SVO_ScreenSize;
+    mat3x4 SVO_ReprojectionMatrix;
+    vec4 SvoParamsDiffuse;
+    vec4 SvoParamsCommon;
+    vec4 SVO_FrustumTL;
+    vec4 ScreenResolution;
+    vec4 CV_WorldViewPosition;
+    vec4 SVO_FrustumBL;
+    vec4 SVO_ProjRatio;
+    vec4 SvoParamsMisc4;
+    vec4 SvoParamsInject;
+}
+frame;
+
+layout(set = 0, binding = 7) uniform sampler linearSampler;
+layout(set = 0, binding = 6) uniform texture2D depthTexture;
+layout(set = 0, binding = 8) uniform texture2D normalTexture;
+layout(set = 0, binding = 5) uniform texture2D reflectionPropertiesTexture;
+layout(set = 0, binding = 19) uniform texture2D screenTraceDepthTexture;
+layout(set = 0, binding = 9) uniform texture2D sceneColorTexture;
+layout(set = 0, binding = 0, rgba32f) uniform writeonly image2D normalReflectanceOutput;
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D albedoDepthOutput;
+layout(set = 0, binding = 2, rgba32f) uniform writeonly image2D positionSmoothnessOutput;
+layout(set = 0, binding = 3, rgba32f) uniform writeonly image2D directionDistanceOutput;
+layout(set = 0, binding = 17) uniform accelerationStructureEXT sceneBVH;
+
+struct InstanceProperties
+{
+    uint baseNonOpaqueIndexOffset;
+};
+
+struct MaterialInfo
+{
+    uint albedoTextureIndex;
+    uint normalTextureIndex;
+    uint specularTextureIndex;
+    uint emittanceIndex;
+    vec2 textureOffset;
+    vec2 textureScale;
+    float shadingModel;
+    float specularColorLuminance;
+    float emissiveStrength;
+    float specularShininess;
+    vec4 diffuseColor;
+};
+
+struct Vertex
+{
+    vec3 position;
+    uint materialIndex;
+    vec4 tangent;
+    vec4 bitangent;
+    vec4 color;
+    vec2 texCoord;
+};
+
+layout(set = 0, binding = 18, scalar) uniform InstanceBuffer
+{
+    InstanceProperties instances[8192];
+}
+instanceBuffer;
+
+layout(set = 0, binding = 16, std430) readonly buffer MaterialBuffer
+{
+    MaterialInfo materials[];
+}
+materialBuffer;
+
+layout(set = 0, binding = 32, scalar) readonly buffer MeshBuffer
+{
+    Vertex vertices[];
+}
+meshes[];
+
+layout(set = 0, binding = 11) uniform texture2DArray materialTexturePool0;
+layout(set = 0, binding = 12) uniform texture2DArray materialTexturePool1;
+layout(set = 0, binding = 13) uniform texture2DArray materialTexturePool2;
+
+vec4 samplePool(int texIndex, vec2 uv, vec4 fallback)
+{
+    if (texIndex < 0)
+        return fallback;
+    int poolIndex = texIndex >> 10;
+    vec3 coord = vec3(uv, float(texIndex & 1023));
+    if (poolIndex == 0)
+        return textureLod(sampler2DArray(materialTexturePool0, linearSampler), coord, 0.0);
+    else if (poolIndex == 1)
+        return textureLod(sampler2DArray(materialTexturePool1, linearSampler), coord, 0.0);
+    else
+        return textureLod(sampler2DArray(materialTexturePool2, linearSampler), coord, 0.0);
+}
+
+void main()
+{
+    // 4x4 tile swizzle per 16-lane wave inside the 16x8 workgroup (8 SIMD16 waves = 4x2 tiles),
+    // matching 1 Xe-core's 8 XVEs on Intel Arc for spatial ray coherence.
+    uint sub = gl_LocalInvocationIndex >> 4u;
+    uint lane = gl_LocalInvocationIndex & 15u;
+    uvec2 localCoord = uvec2(((sub & 3u) << 2u) | (lane & 3u), ((sub >> 2u) << 2u) | (lane >> 2u));
+    uvec2 launchPixel = gl_WorkGroupID.xy * uvec2(16u, 8u) + localCoord;
+    if (launchPixel.x >= LAUNCH_W || launchPixel.y >= LAUNCH_H)
+        return;
+
+    ivec2 halfResolutionAxes = ivec2(greaterThan(frame.SVO_DepthTargetRes.zw, vec2(1.0)));
+    bool halfResolutionX = halfResolutionAxes.x != 0;
+    bool halfResolutionY = halfResolutionAxes.y != 0;
+    ivec2 checkerboardOffset;
+    if (halfResolutionX && (!halfResolutionY))
+    {
+        checkerboardOffset = ivec2(int(frame.SVO_FrameIdByte.x) & 1, 0);
+    }
+    else if ((!halfResolutionX) && halfResolutionY)
+    {
+        checkerboardOffset = ivec2(0, int(frame.SVO_FrameIdByte.x) & 1);
+    }
+    else if (halfResolutionX && halfResolutionY)
+    {
+        int frameIndex = int(frame.SVO_FrameIdByte.x);
+        checkerboardOffset = ivec2(frameIndex & 1, (frameIndex / 2) & 1);
+    }
+    else
+    {
+        checkerboardOffset = ivec2(0);
+    }
+
+    uvec2 scaledPixel = uvec2(halfResolutionX ? (launchPixel.x * 2u) : launchPixel.x,
+                              halfResolutionY ? (launchPixel.y * 2u) : launchPixel.y);
+    uvec2 outputPixel = scaledPixel + uvec2(checkerboardOffset);
+    vec2 screenUV = (vec2(outputPixel) + vec2(0.5)) * frame.SVO_ScreenSize.zw;
+
+    float surfaceSmoothness = clamp(
+        fract(textureLod(sampler2D(reflectionPropertiesTexture, linearSampler), screenUV, 0.0).w * 1.9960938) *
+            frame.SVO_CamPos.w,
+        0.0, 1.0);
+    if (!(surfaceSmoothness > frame.SvoParamsRT.z))
+    {
+        imageStore(normalReflectanceOutput, ivec2(outputPixel), vec4(0.0));
+        imageStore(albedoDepthOutput, ivec2(outputPixel), vec4(0.0));
+        imageStore(positionSmoothnessOutput, ivec2(outputPixel), vec4(0.0));
+        imageStore(directionDistanceOutput, ivec2(outputPixel), vec4(0.0));
+        return;
+    }
+
+    float screenU = screenUV.x;
+    float screenV = screenUV.y;
+    vec3 frustumRay = (frame.SVO_FrustumTL.xyz * ((1.0 - screenU) - screenV)) +
+                      ((frame.SVO_FrustumTR.xyz * screenU) + (frame.SVO_FrustumBL.xyz * screenV));
+
+    vec4 cameraPosition = frame.CV_WorldViewPosition;
+    float centerDepth = textureLod(sampler2D(depthTexture, linearSampler), screenUV, 0.0).x;
+    vec3 worldPosition = (frustumRay * centerDepth) + cameraPosition.xyz;
+
+    vec3 normalSum =
+        normalize((textureLod(sampler2D(normalTexture, linearSampler), screenUV, 0.0).xyz * 2.0) - vec3(1.0));
+    vec3 viewDirection = normalize(frustumRay.xyz);
+    vec3 surfaceNormal = (dot(normalSum, viewDirection) > 0.1) ? -normalSum : normalSum;
+
+    float cameraDistance = length(worldPosition - cameraPosition.xyz);
+    vec3 idealReflection = normalize(reflect(viewDirection, surfaceNormal));
+    vec3 reflectionDirection = idealReflection;
+
+    float reflectionSpread = frame.SVO_curVisAreaAmbient.w;
+    vec3 finalReflectionDirection;
+    if (reflectionSpread > 0.0)
+    {
+        int hemisphereSampleIndex =
+            int(fract(52.982918 * fract(dot((screenUV * frame.SVO_ScreenSize.xy) +
+                                                (vec2(32.665, 11.815) * (frame.SVO_FrameIdByte.x * 2.0)),
+                                            vec2(0.06711056, 0.00583715)))) *
+                32.0) &
+            31;
+        vec3 hemisphereSample = hemisphereSamples[hemisphereSampleIndex];
+        float adjustedSampleZ = hemisphereSample.z - frame.SvoParamsCommon.y;
+        vec3 adjustedHemisphereSample = vec3(hemisphereSample.xy, adjustedSampleZ);
+        float reflectionZ = idealReflection.z;
+        float rotationDenominator = 1.0 + reflectionZ;
+        float inverseRotationDenominator = 1.0 / rotationDenominator;
+        float reflectionY = idealReflection.y;
+        float reflectionX = idealReflection.x;
+        float rotationCrossTerm = (((-1.0) / rotationDenominator) * reflectionY) * reflectionX;
+        mat3 hemisphereRotation = mat3(
+            vec3(((inverseRotationDenominator * reflectionY) * reflectionY) + reflectionZ, rotationCrossTerm,
+                 -reflectionX),
+            vec3(rotationCrossTerm, ((inverseRotationDenominator * reflectionX) * reflectionX) + reflectionZ,
+                 -reflectionY),
+            vec3(reflectionX, reflectionY, reflectionZ));
+        vec3 scatteredDirection;
+        if (reflectionZ > (-0.999))
+            scatteredDirection = normalize(hemisphereRotation * normalize(adjustedHemisphereSample));
+        else
+            scatteredDirection = normalize(vec3(hemisphereSample.xy, -adjustedSampleZ));
+
+        float viewFacing = clamp(dot(-viewDirection, surfaceNormal), 0.0, 1.0);
+        float oneMinusVF = 1.0 - viewFacing;
+        float smoothMix = clamp(mix(surfaceSmoothness, 1.0, oneMinusVF * oneMinusVF) + 0.059999943, 0.0, 1.0);
+        finalReflectionDirection = normalize(
+            ((((mix(scatteredDirection, reflectionDirection,
+                    vec3(sqrt(sqrt(0.3 + (0.7 * smoothMix))))) -
+                reflectionDirection) *
+               mix(vec3(1.0) + ((abs(surfaceNormal) * 8.0) *
+                                clamp(dot(reflectionDirection, surfaceNormal) * 10.0, 0.0, 1.0)),
+                   vec3(1.0), vec3(viewFacing))) *
+              vec3(0.25)) *
+             reflectionSpread) +
+            reflectionDirection);
+    }
+    else
+    {
+        finalReflectionDirection = normalize(reflectionDirection);
+    }
+
+    float absNdotV = abs(dot(viewDirection, surfaceNormal));
+    vec3 rayDirection = finalReflectionDirection;
+    vec3 rayOrigin = worldPosition;
+
+    // Screen-space reflection (SSR) trace (mathematically identical to the game's SSR pass)
+    if ((SSR_STEPS > 0u) && (frame.SvoParamsDiffuse.z > 0.0) && (frame.SvoParamsMisc4.y < cameraDistance) &&
+        (centerDepth < 1.0))
+    {
+        vec4 clipDir = vec4(rayDirection, 0.0) * frame.SVO_ViewProj;
+        vec4 originClipPosition = vec4(rayOrigin, 1.0) * frame.SVO_ViewProj;
+        vec4 offsetClipPosition = originClipPosition - (clipDir * 0.05);
+        vec4 offsetNDC = offsetClipPosition / vec4(offsetClipPosition.w);
+        vec4 originNDC = originClipPosition / vec4(originClipPosition.w);
+        vec2 originUV = (vec2(originNDC.x, -originNDC.y) * 0.5) + vec2(0.5);
+        vec2 initialUVDelta = abs(originUV - ((vec2(offsetNDC.x, -offsetNDC.y) * 0.5) + vec2(0.5)));
+        float initialStepLength = ((0.05 / max(initialUVDelta.x, initialUVDelta.y)) * 0.00390625) + 0.001;
+        float stepJitter = 0.85 + (fract(52.982918 * fract(dot((originUV.xy * frame.SVO_ScreenSize.xy) +
+                                                                   (vec2(32.665, 11.815) * frame.SVO_FrameIdByte.y),
+                                                               vec2(0.06711056, 0.00583715)))) *
+                                   0.15);
+
+        float nearFarY = frame.PS_NearFarClipDist.y;
+        float projRatioX = frame.SVO_ProjRatio.x;
+        float projRatioYFar = frame.SVO_ProjRatio.y * nearFarY;
+
+        vec2 previousScreenUV = originUV;
+        vec4 prevClip = originClipPosition;
+        float traveledDistance = 0.0;
+        float stepLength = initialStepLength;
+        [[dont_unroll]] for (int stepIndex = 0; stepIndex < int(SSR_STEPS); stepIndex++)
+        {
+            float jitteredStepLength = stepLength * stepJitter;
+            float nextRayDistance = traveledDistance + jitteredStepLength;
+            vec4 nextClipPosition = prevClip + (clipDir * jitteredStepLength);
+            float invW = 1.0 / nextClipPosition.w;
+            vec2 nextUV = (vec2(nextClipPosition.x, -nextClipPosition.y) * (0.5 * invW)) + vec2(0.5);
+            float nextDepth = nextClipPosition.z * invW;
+            if (nextUV.x < 0.0 || nextUV.x > 1.0 || nextUV.y < 0.0 || nextUV.y > 1.0 || nextDepth < 0.0 ||
+                nextDepth > 1.0)
+            {
+                break;
+            }
+            vec2 uvDelta = abs(nextUV - previousScreenUV);
+            float minScreenStepScale = jitteredStepLength / max(uvDelta.x, uvDelta.y);
+            float sampledDepth = textureLod(sampler2D(screenTraceDepthTexture, linearSampler), nextUV, 0.0).x;
+            float sceneDepth = sampledDepth * nearFarY;
+            float rayDepth = projRatioYFar / (nextDepth - projRatioX);
+            float nextStepLength =
+                min((minScreenStepScale * kSsrStepFactor[stepIndex]) + 0.001,
+                    sceneDepth * 0.2);
+            if (rayDepth > sceneDepth &&
+                sceneDepth > (min(rayDepth, ((rayDepth - 32.0) * 0.75) + 32.0) - nextStepLength))
+            {
+                vec2 screenEdgeFade =
+                    clamp(((vec2(0.5) - abs(nextUV - vec2(0.5))) * 15.0) / vec2(0.001 + absNdotV), vec2(0.0),
+                          vec2(1.0));
+                float edgeWeight = min(screenEdgeFade.x, screenEdgeFade.y);
+                float edgeNoise = fract(52.982918 * fract(dot((screenUV * frame.SVO_ScreenSize.xy) +
+                                                                  (vec2(32.665, 11.815) * frame.SVO_FrameIdByte.x),
+                                                              vec2(0.06711056, 0.00583715))));
+                if (((edgeWeight * edgeWeight) * (3.0 - (2.0 * edgeWeight))) >= (edgeNoise * edgeNoise))
+                {
+                    bool frontFacingHit =
+                        dot(((textureLod(sampler2D(normalTexture, linearSampler), nextUV, 0.0) * 2.0) - vec4(1.0)).xyz,
+                            -rayDirection) > (rayDepth * (-0.001));
+                    if (frontFacingHit)
+                    {
+                        vec3 reprojectedPosition =
+                            vec4(nextUV.x, nextUV.y, 1.0, 1.0 / sampledDepth) * frame.SVO_ReprojectionMatrix;
+                        vec3 sceneColor = min(textureLod(sampler2D(sceneColorTexture, linearSampler),
+                                                         reprojectedPosition.xy / vec2(reprojectedPosition.z), 0.0)
+                                                  .xyz,
+                                              vec3(10.0));
+                        float reflectionEnergy = length(sceneColor);
+                        vec4 directionEnergy = vec4(rayDirection * reflectionEnergy, reflectionEnergy);
+                        float absoluteScreenHitDistance = abs(nextRayDistance);
+                        float adjustedCameraDistance = length(((rayOrigin + (rayDirection * nextRayDistance)) -
+                                                               (normalize(rayDirection) * absoluteScreenHitDistance)) -
+                                                              vec3(cameraPosition.xyz));
+                        vec4 colorDepth =
+                            vec4(sceneColor,
+                                 centerDepth + (adjustedCameraDistance / (adjustedCameraDistance + absoluteScreenHitDistance)));
+                        imageStore(normalReflectanceOutput, ivec2(outputPixel), directionEnergy);
+                        imageStore(albedoDepthOutput, ivec2(outputPixel), colorDepth);
+                        imageStore(positionSmoothnessOutput, ivec2(outputPixel), vec4(0.0));
+                        imageStore(directionDistanceOutput, ivec2(outputPixel), vec4(0.0));
+                        return;
+                    }
+                }
+                break;
+            }
+            previousScreenUV = nextUV;
+            traveledDistance = nextRayDistance;
+            prevClip = nextClipPosition;
+            stepLength = nextStepLength;
+        }
+    }
+
+    // Inline ray query BVH traversal and closest-hit shading
+    float maxDistance = frame.SvoParamsRT.x;
+    float minDistance = 0.01 + clamp(cameraDistance / maxDistance, 0.0, 1.0);
+
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, sceneBVH, RAY_FLAGS, 0xFFu, rayOrigin, minDistance, rayDirection, maxDistance);
+
+
+    while (rayQueryProceedEXT(query))
+    {
+        if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            uint hitGroupRecord = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, false) +
+                                  rayQueryGetIntersectionGeometryIndexEXT(query, false);
+            if (hitGroupRecord != 1u)
+            {
+                rayQueryConfirmIntersectionEXT(query);
+            }
+            else
+            {
+                int instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(query, false);
+                int primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(query, false);
+                uint meshIndex = uint(instIdx) & 8191u;
+                uint nonOpaqueBase = instanceBuffer.instances[meshIndex].baseNonOpaqueIndexOffset;
+                uint firstV = 3u * uint(primIdx) + nonOpaqueBase;
+                uint mIdx = nonuniformEXT(meshIndex);
+                uint matIdx = meshes[mIdx].vertices[firstV].materialIndex;
+                int albedoTexIdx = int(materialBuffer.materials[matIdx].albedoTextureIndex) - 1;
+                float alpha = 1.0;
+                if (albedoTexIdx >= 0)
+                {
+                    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, false);
+                    vec2 uv0 = meshes[mIdx].vertices[firstV].texCoord;
+                    vec2 uv1 = meshes[mIdx].vertices[firstV + 1u].texCoord;
+                    vec2 uv2 = meshes[mIdx].vertices[firstV + 2u].texCoord;
+                    vec2 texOff = materialBuffer.materials[matIdx].textureOffset;
+                    vec2 texScale = materialBuffer.materials[matIdx].textureScale;
+                    vec2 materialUV = fract((fract((((uv0 * ((1.0 - bary.x) - bary.y)) + (uv1 * bary.x)) + (uv2 * bary.y)) +
+                                                   texOff) *
+                                             texScale) -
+                                            vec2(0.0009765625));
+                    alpha = samplePool(albedoTexIdx, materialUV, vec4(0.0, 0.0, 0.0, 1.0)).w;
+                }
+                if (alpha >= 0.25)
+                {
+                    rayQueryConfirmIntersectionEXT(query);
+                }
+            }
+        }
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT)
+    {
+        float missMaxDist = frame.SvoParamsRT.x;
+        imageStore(normalReflectanceOutput, ivec2(outputPixel), vec4(rayDirection, 4095.0));
+        imageStore(albedoDepthOutput, ivec2(outputPixel), vec4(1.0));
+        imageStore(positionSmoothnessOutput, ivec2(outputPixel),
+                   vec4((rayOrigin + (rayDirection * missMaxDist)) - frame.CV_WorldViewPosition.xyz, 1.0));
+        imageStore(directionDistanceOutput, ivec2(outputPixel), vec4(rayDirection, missMaxDist + 1.0));
+        return;
+    }
+
+    // Closest hit shading
+    uint committedHitGroup = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, true) +
+                             rayQueryGetIntersectionGeometryIndexEXT(query, true);
+    int instanceIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(query, true);
+    int primitiveIndex = rayQueryGetIntersectionPrimitiveIndexEXT(query, true);
+    vec2 barycentrics = rayQueryGetIntersectionBarycentricsEXT(query, true);
+    float hitDistance = rayQueryGetIntersectionTEXT(query, true);
+    bool isNonOpaque = (committedHitGroup == 1u);
+
+    float firstVertexWeight = (1.0 - barycentrics.x) - barycentrics.y;
+    uint meshIndex = uint(instanceIndex) & 8191u;
+    uint vertexRangeOffset = isNonOpaque ? instanceBuffer.instances[meshIndex].baseNonOpaqueIndexOffset : 0u;
+    uint firstVertexIndex = 3u * uint(primitiveIndex) + vertexRangeOffset;
+    uint secondVertexIndex = firstVertexIndex + 1u;
+    uint thirdVertexIndex = firstVertexIndex + 2u;
+
+    uint cmIdx = nonuniformEXT(meshIndex);
+    uint materialIndex = meshes[cmIdx].vertices[firstVertexIndex].materialIndex;
+    vec2 uv0 = meshes[cmIdx].vertices[firstVertexIndex].texCoord;
+    vec2 uv1 = meshes[cmIdx].vertices[secondVertexIndex].texCoord;
+    vec2 uv2 = meshes[cmIdx].vertices[thirdVertexIndex].texCoord;
+    vec2 interpUV = ((uv0 * firstVertexWeight) + (uv1 * barycentrics.x)) + (uv2 * barycentrics.y);
+
+    MaterialInfo mat = materialBuffer.materials[materialIndex];
+    int albedoTextureIndex = int(mat.albedoTextureIndex) - 1;
+    int normalTextureIndex = int(mat.normalTextureIndex) - 1;
+    int specularTextureIndex = int(mat.specularTextureIndex) - 1;
+
+    vec2 wrappedUV = fract((fract(interpUV + mat.textureOffset) * mat.textureScale) - vec2(0.0009765625));
+
+    vec4 albedoSample;
+    vec4 normalSample;
+    vec4 specularSample;
+    // Fast path: all 3 textures live in materialTexturePool0 (0..1023) -> fire all textureLod back-to-back!
+    if ((uint(albedoTextureIndex) | uint(normalTextureIndex) | uint(specularTextureIndex)) < 1024u)
+    {
+        albedoSample = textureLod(sampler2DArray(materialTexturePool0, linearSampler),
+                                               vec3(wrappedUV, float(albedoTextureIndex)), 0.0);
+        normalSample = textureLod(sampler2DArray(materialTexturePool0, linearSampler),
+                                  vec3(wrappedUV, float(normalTextureIndex)), 0.0);
+        specularSample = textureLod(sampler2DArray(materialTexturePool0, linearSampler),
+                                    vec3(wrappedUV, float(specularTextureIndex)), 0.0);
+    }
+    else
+    {
+        albedoSample = samplePool(albedoTextureIndex, wrappedUV, vec4(0.0, 0.0, 0.0, 1.0));
+        normalSample = samplePool(normalTextureIndex, wrappedUV, vec4(0.5, 0.5, 1.0, 1.0));
+        specularSample = samplePool(specularTextureIndex, wrappedUV, vec4(1.0));
+    }
+
+    // Non-critical-path vertex loads & TBN construction overlap with texture fetch latency!
+    vec4 t0 = meshes[nonuniformEXT(meshIndex)].vertices[firstVertexIndex].tangent;
+    vec4 t1 = meshes[nonuniformEXT(meshIndex)].vertices[secondVertexIndex].tangent;
+    vec4 t2 = meshes[nonuniformEXT(meshIndex)].vertices[thirdVertexIndex].tangent;
+    vec4 b0 = meshes[nonuniformEXT(meshIndex)].vertices[firstVertexIndex].bitangent;
+    vec4 b1 = meshes[nonuniformEXT(meshIndex)].vertices[secondVertexIndex].bitangent;
+    vec4 b2 = meshes[nonuniformEXT(meshIndex)].vertices[thirdVertexIndex].bitangent;
+    mat3x4 objectToWorldTransposed = transpose(rayQueryGetIntersectionObjectToWorldEXT(query, true));
+
+    float shadingModel = mat.shadingModel;
+    bool useNegativeReflectance = shadingModel == 0.25;
+    vec3 vertexColor = vec3(1.0);
+    if (!(useNegativeReflectance || (shadingModel == 0.75)))
+    {
+        vertexColor = (((meshes[nonuniformEXT(meshIndex)].vertices[firstVertexIndex].color * firstVertexWeight) +
+                        (meshes[nonuniformEXT(meshIndex)].vertices[secondVertexIndex].color * barycentrics.x)) +
+                       (meshes[nonuniformEXT(meshIndex)].vertices[thirdVertexIndex].color * barycentrics.y))
+                          .xyz;
+    }
+
+    vec3 worldNormal = normalize(
+        (mat3((((t0 * firstVertexWeight) + (t1 * barycentrics.x)) + (t2 * barycentrics.y)).xyz,
+              (((b0 * firstVertexWeight) + (b1 * barycentrics.x)) + (b2 * barycentrics.y)).xyz,
+              ((normalize(cross(t0.xyz, b0.xyz) * t0.w) * firstVertexWeight) +
+               (normalize(cross(t1.xyz, b1.xyz) * t1.w) * barycentrics.x)) +
+                  (normalize(cross(t2.xyz, b2.xyz) * t2.w) * barycentrics.y)) *
+         ((normalSample.xyz * 2.0) - vec3(1.0))) *
+        mat3(objectToWorldTransposed[0].xyz, objectToWorldTransposed[1].xyz, objectToWorldTransposed[2].xyz));
+
+    ivec3 quantizedReflectance =
+        clamp(ivec3(sqrt(sqrt(max(vec3(0.0), (specularSample * mat.specularColorLuminance).xyz))) * 15.0),
+              ivec3(0), ivec3(15));
+    float packedReflectance =
+        float((quantizedReflectance.x + (quantizedReflectance.y * 16)) + (quantizedReflectance.z * 256));
+    float signedReflectance = useNegativeReflectance ? -packedReflectance : packedReflectance;
+    vec3 emissiveNormal = worldNormal * (1.0 + ((mat.emissiveStrength * 0.1) * albedoSample.w));
+    vec3 albedo = (albedoSample.xyz * vec3(mat.diffuseColor.xyz)) * vertexColor;
+    float smoothness = max(0.01, mat.specularShininess * clamp(normalSample.w, 0.0, 1.0));
+
+    float absoluteHitDistance = abs(hitDistance);
+    uvec2 hitLaunchPixel = uvec2(
+        (frame.SVO_DepthTargetRes.z > 1.0) ? (outputPixel.x >> 1u) : outputPixel.x,
+        (frame.SVO_DepthTargetRes.w > 1.0) ? (outputPixel.y >> 1u) : outputPixel.y);
+    float hitOutDepth =
+        textureLod(sampler2D(depthTexture, linearSampler), vec2(hitLaunchPixel) / frame.ScreenResolution.xy, 0.0).x;
+    imageStore(normalReflectanceOutput, ivec2(outputPixel), vec4(emissiveNormal, signedReflectance));
+    imageStore(albedoDepthOutput, ivec2(outputPixel), vec4(albedo, hitOutDepth));
+    imageStore(positionSmoothnessOutput, ivec2(outputPixel),
+               vec4((rayOrigin + (rayDirection * absoluteHitDistance)) - frame.CV_WorldViewPosition.xyz, smoothness));
+    imageStore(directionDistanceOutput, ivec2(outputPixel), vec4(rayDirection, absoluteHitDistance));
+}
